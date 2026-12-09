@@ -158,6 +158,21 @@ def _exercise(base_url, log_path):
         umbp_retention_id=instance,
     ).json() == {"session_id": session, "dispatched": True, "status": "ADMITTED"}
 
+    for prompts, n in (([target, list(reversed(target))], 1), (target, 2)):
+        response = post(
+            "/generate",
+            expected_status=400,
+            input_ids=prompts,
+            session_id=session,
+            sampling_params={"n": n, "max_new_tokens": PAGE + 1, "temperature": 0.8},
+            session_params={
+                "umbp_retention_id": instance,
+                "umbp_retention_revision": 1,
+                "umbp_retention_lease_ms": 60_000,
+            },
+        )
+        assert "one prompt and one sample" in response.text
+
     before = metrics()
     for name in (
         "sglang:hicache_backup_tokens_total",

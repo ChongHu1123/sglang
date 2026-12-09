@@ -73,15 +73,24 @@ class UMBPRetentionBranch:
             return self.closed_status
         if lease_ms > self.max_lease_ms:
             return "LIMIT"
-        try:
-            status = self.client.replace_context(
-                ContextRevision(*self.identity, revision), keys, lease_ms
-            ).name
-        except RuntimeError:
-            status = "UNAVAILABLE"
-        if status in ("APPLIED", "DUPLICATE", "UNAVAILABLE"):
+        context = ContextRevision(*self.identity, revision)
+        started = time.monotonic()
+        uncertain = False
+        for _ in range(2):
+            try:
+                status = self.client.replace_context(context, keys, lease_ms).name
+            except (RuntimeError, TimeoutError):
+                status = "UNAVAILABLE"
+            if status != "UNAVAILABLE":
+                break
+            # Retry this completed leaf on its bound owner, before returning to
+            # the scheduler. Never rebuild the snapshot from another generation.
+            uncertain = True
+            if time.monotonic() - started >= min(30.0, lease_ms / 1000):
+                break
+        if uncertain or status in ("APPLIED", "DUPLICATE"):
             self.highest_revision = max(self.highest_revision, revision)
-        if status in ("APPLIED", "UNAVAILABLE"):
+        if status == "APPLIED" or uncertain:
             # This deadline keeps an End address; only the owner grants a lease.
             # A failed replacement may have left the previous, longer lease intact.
             self.route_expires_at = max(

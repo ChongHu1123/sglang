@@ -1324,6 +1324,31 @@ class TestGenerateReqInputNormalization(CustomTestCase):
         self.assertEqual(req.session_id, "explicit")
         self.assertEqual(req.session_params, retention)
 
+        plain = GenerateReqInput(
+            text=["a", "b"], session_params={"id": "s", "umbp_retention_id": None}
+        )
+        plain.normalize_batch_and_arguments()
+        self.assertEqual(plain.batch_size, 2)
+        with self.assertRaisesRegex(ValueError, "one prompt and one sample"):
+            GenerateReqInput(
+                text="Hello",
+                session_id="explicit",
+                session_params=retention,
+                sampling_params={"n": 2, "beam_width": 2},
+            ).normalize_batch_and_arguments()
+
+        for prompts, n in ((["Hello", "World"], 1), ("Hello", 2)):
+            with (
+                self.subTest(prompts=prompts, n=n),
+                self.assertRaisesRegex(ValueError, "one prompt and one sample"),
+            ):
+                GenerateReqInput(
+                    text=prompts,
+                    session_id="explicit",
+                    sampling_params={"n": n, "max_new_tokens": 32},
+                    session_params=retention,
+                ).normalize_batch_and_arguments()
+
         with self.assertRaisesRegex(ValueError, "cannot both be set"):
             GenerateReqInput(
                 text="Hello",

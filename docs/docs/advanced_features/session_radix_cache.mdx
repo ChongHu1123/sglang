@@ -70,6 +70,13 @@ prefix replaces the previous set with zero keys. `INCOMPLETE` leaves the previou
 set and deadline in force. A higher revision with a complete snapshot renews
 the lease. A duplicate of the same payload and revision preserves the deadline.
 
+Submit one prompt with one sample per retention revision. Batch inputs and
+parallel sampling are rejected before tokenizer dispatch. If a Replace reply
+is uncertain, completion retries the captured payload once on its original
+owner within 30 seconds and within the requested lease. A final `UNAVAILABLE`
+leaves the owner outcome unknown. Use a higher revision for the next generation
+or End. Generating again can produce different FULL pages.
+
 On the opt-in control endpoints, `dispatched` confirms the local IPC send.
 `UNAVAILABLE` (HTTP 503) means the result is uncertain. Retry the same operation.
 `INVALID` is HTTP 400, stale or conflicting revisions are HTTP 409, unknown

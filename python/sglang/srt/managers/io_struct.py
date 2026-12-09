@@ -548,6 +548,16 @@ class GenerateReqInput:
                 raise ValueError("session_id and session_params cannot both be set.")
         self._handle_parallel_sampling()
 
+        if self.session_params is not None and (
+            not self.is_single or self._sampling_params_beam_width() > 1
+        ):
+            params = self.session_params
+            for item in params if isinstance(params, list) else (params,):
+                if isinstance(item, dict) and item.get("umbp_retention_id") is not None:
+                    raise ValueError(
+                        "UMBP retention requires one prompt and one sample per revision."
+                    )
+
         if self.is_single:
             self._normalize_single_inputs()
         else:

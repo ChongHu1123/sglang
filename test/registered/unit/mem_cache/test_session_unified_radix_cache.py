@@ -271,7 +271,34 @@ class TestSessionUnifiedRadixCache(CustomTestCase):
         req.session_generation = generation
         req.umbp_retention = ("first", 1, 10000)
         req.finished_reason = FINISH_LENGTH(length=1)
-        cache.checkpoint(req, up_to=len(tokens))
+        # Drop the reply after the real owner commits this checkpoint.
+        calls = []
+        clock = SimpleNamespace(now=time.monotonic())
+
+        def drop_first_reply(context, object_keys, lease_ms):
+            calls.append((context, tuple(object_keys), lease_ms))
+            reply = client.replace_context(context, object_keys, lease_ms)
+            if len(calls) == 1:
+                self.assertEqual(reply, ContextResult.APPLIED)
+                clock.now += 5  # Standalone gRPC deadline.
+                return ContextResult.UNAVAILABLE
+            return reply
+
+        with (
+            patch(
+                "sglang.srt.mem_cache.storage.umbp.retention.time",
+                SimpleNamespace(monotonic=lambda: clock.now),
+            ),
+            patch.object(
+                branch, "client", SimpleNamespace(replace_context=drop_first_reply)
+            ),
+        ):
+            cache.checkpoint(req, up_to=len(tokens))
+        self.assertEqual(
+            req.umbp_retention_result, {"status": "DUPLICATE", "key_count": 8}
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
         cache.unlock(req.lock)
         self.assertFalse(cache.ongoing_backup)
 
