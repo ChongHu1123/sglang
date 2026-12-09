@@ -134,6 +134,7 @@ from sglang.srt.managers.io_struct import (
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
     TokenizerWorkerRegistrationReq,
+    UMBPRetentionControlOutput,
     UpdateWeightFromDiskReqInput,
     UpdateWeightFromDiskReqOutput,
     async_sock_recv,
@@ -958,6 +959,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.last_receive_tstamp = real_time()
 
         # Session
+        self.umbp_control_futures = {}  # control rid -> scheduler acknowledgement
         self.session_futures = {}  # session_id -> asyncio event
 
         # Subprocess liveness watchdog — set by Engine or http_server after construction
@@ -1138,6 +1140,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             [
                 (AbortReq, self._handle_abort_req),
                 (OpenSessionReqOutput, self._handle_open_session_req_output),
+                (UMBPRetentionControlOutput, self._handle_umbp_control_output),
                 (
                     UpdateWeightFromDiskReqOutput,
                     self._handle_update_weights_from_disk_req_output,
@@ -3937,6 +3940,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ) -> None:
         """Accumulate metadata; subclasses may use finish_reason for terminal data."""
         for key, values in customized_info.items():
+            if key == "umbp_retention":
+                if finish_reason is not None and values[index] is not None:
+                    meta_info[key] = values[index]
+                continue
             self._accumulate_request_meta_info(
                 meta_info,
                 state,
@@ -5003,6 +5010,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             pending_ep_size=final,
             scale_phase=responses[0].scale_phase,
         )
+
+    def _handle_umbp_control_output(self, reply):
+        future = self.umbp_control_futures.get(reply.rid)
+        if future is not None and not future.done():
+            future.set_result(reply.status)
 
     def _handle_open_session_req_output(self, recv_obj):
         future = self.session_futures.get(recv_obj.session_id)

@@ -1722,11 +1722,32 @@ async def unload_lora_adapter(
     return ORJSONResponse(msgspec_to_builtins(result), status_code=status_code)
 
 
+def _umbp_control_response(receipt: dict) -> ORJSONResponse:
+    code = {
+        "ADMITTED": HTTPStatus.OK,
+        "APPLIED": HTTPStatus.OK,
+        "DUPLICATE": HTTPStatus.OK,
+        "INVALID": HTTPStatus.BAD_REQUEST,
+        "UNKNOWN_INSTANCE": HTTPStatus.NOT_FOUND,
+        "STALE_REVISION": HTTPStatus.CONFLICT,
+        "STALE_EPOCH": HTTPStatus.CONFLICT,
+        "CONFLICT": HTTPStatus.CONFLICT,
+        "CLOSING": HTTPStatus.CONFLICT,
+        "ENDED": HTTPStatus.CONFLICT,
+        "LIMIT": HTTPStatus.TOO_MANY_REQUESTS,
+        "UNSUPPORTED": HTTPStatus.NOT_IMPLEMENTED,
+        "UNAVAILABLE": HTTPStatus.SERVICE_UNAVAILABLE,
+    }.get(receipt["status"], HTTPStatus.INTERNAL_SERVER_ERROR)
+    return ORJSONResponse(receipt, status_code=code)
+
+
 @app.api_route("/open_session", methods=["GET", "POST"])
 async def open_session(obj: Annotated[OpenSessionReqInput, Body()], request: Request):
     """Open a session, and return its unique session id."""
     try:
         session_id = await _global_state.tokenizer_manager.open_session(obj, request)
+        if isinstance(session_id, dict):
+            return _umbp_control_response(session_id)
         if session_id is None:
             raise Exception(
                 "Failed to open the session. Check if a session with the same id is still open."
@@ -1740,7 +1761,9 @@ async def open_session(obj: Annotated[OpenSessionReqInput, Body()], request: Req
 async def close_session(obj: Annotated[CloseSessionReqInput, Body()], request: Request):
     """Close the session."""
     try:
-        await _global_state.tokenizer_manager.close_session(obj, request)
+        receipt = await _global_state.tokenizer_manager.close_session(obj, request)
+        if receipt is not None:
+            return _umbp_control_response(receipt)
         return Response(status_code=200)
     except Exception as e:
         return _create_error_response(e)

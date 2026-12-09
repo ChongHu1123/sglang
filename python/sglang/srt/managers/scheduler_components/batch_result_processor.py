@@ -1181,6 +1181,7 @@ class SchedulerBatchResultProcessor:
                 return False
         return not any(
             req.beam_group is not None
+            or getattr(req, "umbp_retention", None) is not None
             or req.custom_logit_processor is not None
             or req.return_logprob
             or req.return_hidden_states
@@ -1862,7 +1863,12 @@ class SchedulerBatchResultProcessor:
                     else True
                 )
                 # The send fills a None finished_len, which the release reads.
-                if pending_releases is not None and req.finished_len is not None:
+                # An opt-in response also carries the receipt from its KV checkpoint.
+                if (
+                    pending_releases is not None
+                    and req.finished_len is not None
+                    and getattr(req, "umbp_retention", None) is None
+                ):
                     pending_releases.append((req, checkpoint))
                 else:
                     self._prepare_kv_cache_release(req)

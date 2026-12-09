@@ -1312,11 +1312,23 @@ class TestGenerateReqInputNormalization(CustomTestCase):
         self.assertIsNone(req.session_params)
         self.assertEqual(req[2].session_id, "session1")
 
+        retention = {
+            "umbp_retention_id": "branch-instance",
+            "umbp_retention_revision": 1,
+            "umbp_retention_lease_ms": 30000,
+        }
+        req = GenerateReqInput(
+            text="Hello", session_id="explicit", session_params=retention
+        )
+        req.normalize_batch_and_arguments()
+        self.assertEqual(req.session_id, "explicit")
+        self.assertEqual(req.session_params, retention)
+
         with self.assertRaisesRegex(ValueError, "cannot both be set"):
             GenerateReqInput(
                 text="Hello",
                 session_id="explicit",
-                session_params={"id": "legacy"},
+                session_params={"id": "legacy", **retention},
             ).normalize_batch_and_arguments()
 
     def test_getitem_method(self):

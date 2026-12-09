@@ -1866,6 +1866,18 @@ class UnifiedRadixCache(BasePrefixCache):
                 comp.free_out_of_window_slots(req, frontier, insert_params)
 
         if effective_cache_len <= 0:
+            if (
+                self.enable_session_radix_cache
+                and is_finished
+                and req.umbp_retention is not None
+                and len(token_ids) < self.page_size
+            ):
+                from sglang.srt.managers.req_types import FINISH_ABORT
+
+                if not isinstance(req.finished_reason, FINISH_ABORT):
+                    self._retain_umbp_prefix(
+                        req, self.root_node_handle(req.extra_key), expected_pages=0
+                    )
             for comp in self._components_tuple:
                 comp.cleanup_after_caching_req(
                     req, is_finished=is_finished, insert_params=insert_params
@@ -2011,7 +2023,14 @@ class UnifiedRadixCache(BasePrefixCache):
             from sglang.srt.managers.req_types import FINISH_ABORT
 
             if not isinstance(req.finished_reason, FINISH_ABORT):
-                self.session_refs.register_session_ref(req=req, leaf=last_node)
+                full_leaf = self.session_refs.register_session_ref(
+                    req=req, leaf=last_node
+                )
+                if req.umbp_retention is not None and full_leaf is not None:
+                    full_tokens = max(0, len(token_ids) - int(self.tree_core.is_eagle))
+                    self._retain_umbp_prefix(
+                        req, full_leaf, expected_pages=full_tokens // self.page_size
+                    )
 
         # After the last prefill chunk, decode retires the request's own window, so
         # the rest of the forward must enter the tree now to keep a window at its end.
@@ -5509,6 +5528,166 @@ class UnifiedRadixCache(BasePrefixCache):
         return self.is_mamba_enabled or self.request_mamba_only
 
     # ---- Session radix cache API (delegates to composed UnifiedSessionRefTracker) ----
+
+    def _umbp_retention_backend(self):
+        from sglang.srt.mem_cache.storage.umbp.umbp_store import UMBPStore
+
+        if self.linker is not None:
+            backend = self.linker.backend
+            store = getattr(backend, "storage", None)
+        else:
+            backend = getattr(
+                getattr(self, "cache_controller", None), "storage_backend", None
+            )
+            store = backend
+        if not isinstance(store, UMBPStore):
+            return None
+        config = store.storage_config
+        if config is not None and (
+            config.tp_size,
+            config.attn_cp_size,
+            config.pp_size,
+        ) != (1, 1, 1):
+            return None
+        return store, backend
+
+    def open_umbp_retention(
+        self, session_id: str, instance: str, *, retry: bool = False
+    ) -> str:
+        from uuid import uuid4
+
+        from sglang.srt.mem_cache.storage.umbp.retention import (
+            UMBPRetentionBranch,
+            valid_instance,
+        )
+
+        if not valid_instance(instance):
+            return "INVALID"
+        storage = self._umbp_retention_backend()
+        if storage is None:
+            return "UNSUPPORTED"
+        if not hasattr(self, "_umbp_branches"):
+            self._umbp_branches = {}
+            self._umbp_adapter_epoch = uuid4().hex
+        now = time.monotonic()
+        branches = self._umbp_branches
+        # A closed generation with a possibly live lease can still get an End retry.
+        for key, branch in tuple(branches.items()):
+            if (
+                branch.generation != self.session_refs.current_generation(key[0])
+                and branch.route_expires_at <= now
+            ):
+                del branches[key]
+        key = (session_id, instance)
+        if key in branches:
+            branch = branches[key]
+            if branch.end_revision is not None:
+                return branch.closed_status
+            if retry and branch.generation == self.session_refs.current_generation(
+                session_id
+            ):
+                return "ADMITTED"
+            return "CONFLICT"
+        if retry:
+            return "UNKNOWN_INSTANCE"
+        if len(branches) >= 1024:
+            return "LIMIT"
+        try:
+            branch = UMBPRetentionBranch.open(storage[0], self._umbp_adapter_epoch)
+        except RuntimeError as exc:
+            logger.warning("UMBP retention discovery failed: %s", exc)
+            return "UNAVAILABLE"
+        if branch is None:
+            return "UNSUPPORTED"
+        branch.generation = self.open_radix_session(session_id)
+        branches[key] = branch
+        return "ADMITTED"
+
+    def bind_umbp_generation(self, req: Req, session_id: str) -> None:
+        # A delayed turn must not acquire local references in a reopened generation.
+        instance, _, _ = req.umbp_retention
+        branch = getattr(self, "_umbp_branches", {}).get((session_id, instance))
+        if branch is None or branch.generation != self.session_refs.current_generation(
+            session_id
+        ):
+            req.umbp_retention_result = {"status": "UNKNOWN_INSTANCE"}
+        elif branch.end_revision is not None:
+            req.umbp_retention_result = {"status": branch.closed_status}
+        else:
+            req.session_generation = branch.generation
+            return
+        req.umbp_retention = None
+
+    def end_umbp_retention(self, session_id: str, instance: str, revision: int) -> str:
+        branches = getattr(self, "_umbp_branches", {})
+        key = (session_id, instance)
+        branch = branches.get(key)
+        if branch is None:
+            return "UNKNOWN_INSTANCE"
+        status = branch.end(revision)
+        logger.info(
+            "UMBP EndContext session=%s revision=%s status=%s",
+            session_id,
+            revision,
+            status,
+        )
+        return status
+
+    def _retain_umbp_prefix(
+        self, req: Req, leaf: NodeId, *, expected_pages: int
+    ) -> None:
+        instance, revision, lease = req.umbp_retention
+        session_id = self.session_refs.session_id_for_req(req)
+        branch = getattr(self, "_umbp_branches", {}).get((session_id, instance))
+        if (
+            branch is None
+            or branch.generation != req.session_generation
+            or branch.generation != self.session_refs.current_generation(session_id)
+        ):
+            req.umbp_retention_result = {"status": "UNKNOWN_INSTANCE"}
+            return
+        storage = self._umbp_retention_backend()
+        if storage is None or storage[0] is not branch.store:
+            req.umbp_retention_result = {"status": "UNAVAILABLE"}
+            return
+        page_keys = []
+        try:
+            (path,) = self.tree_core.collect_path_info([leaf])
+            for span in path:
+                pages = self.tree_core.get_hash_values(span.node_id)
+                length = span.path_end - span.path_start
+                if (
+                    length % self.page_size
+                    or len(pages) != length // self.page_size
+                    or not all(pages)
+                ):
+                    raise ValueError("incomplete FULL page hashes")
+                page_keys.extend(pages)
+            if len(page_keys) != expected_pages:
+                raise ValueError("FULL path does not cover the completed prefix")
+            keys, multiplier = storage[1].retention_keys(page_keys)
+            if (
+                multiplier <= 0
+                or len(keys) != len(page_keys) * multiplier
+                or not all(keys)
+            ):
+                raise ValueError("incomplete FULL object keys")
+        except (LookupError, RuntimeError, TypeError, ValueError) as exc:
+            logger.warning(
+                "Incomplete UMBP snapshot for session %s: %s", session_id, exc
+            )
+            req.umbp_retention_result = {"status": "INCOMPLETE"}
+            return
+        keys = list(dict.fromkeys(keys))
+        status = branch.replace(revision, keys, lease)
+        req.umbp_retention_result = {"status": status, "key_count": len(keys)}
+        logger.info(
+            "UMBP ReplaceContext session=%s revision=%s keys=%s status=%s",
+            session_id,
+            revision,
+            len(keys),
+            status,
+        )
 
     def open_radix_session(self, session_id: str) -> Optional[int]:
         return self.session_refs.open_radix_session(session_id)

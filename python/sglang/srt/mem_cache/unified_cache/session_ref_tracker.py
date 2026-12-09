@@ -10,6 +10,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
+from sglang.srt.mem_cache.unified_cache.components import BASE_COMPONENT_TYPE
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
 
 if TYPE_CHECKING:
@@ -38,11 +39,11 @@ class UnifiedSessionRefTracker:
     enable_session_radix_cache: bool
 
     def __post_init__(self) -> None:
+        self._session_incarnation_counter = 0
         self.reset()
 
     def reset(self) -> None:
         self._closed_session_ids: OrderedDict[str, None] = OrderedDict()
-        self._session_incarnation_counter: int = 0
         self._session_generations: dict[str, int] = {}
         for component in self.components:
             component.reset_session_state()
@@ -53,32 +54,39 @@ class UnifiedSessionRefTracker:
             session_id = req.session.session_id
         return session_id
 
-    def register_session_ref(self, req: Req, leaf: NodeId) -> None:
+    def register_session_ref(self, req: Req, leaf: NodeId) -> Optional[NodeId]:
         """Register the leaf a finished request's insert ended on with each
         component; the request's lock sits on a different node."""
         if not self.enable_session_radix_cache:
-            return
+            return None
 
         session = req.session
         if session is not None and session.streaming:
-            return
+            return None
 
         session_id = self.session_id_for_req(req)
         if session_id is None or session_id in self._closed_session_ids:
-            return
+            return None
 
         current_generation = self._session_generations.get(session_id)
         if current_generation is None or req.session_generation != current_generation:
             logger.warning("register_session_ref called for stale request; Skip it.")
-            return
+            return None
 
         node = self.tree_core.node_by_id(leaf)
         if node is self.tree_core.root_node:
-            return
+            return leaf
 
+        full_leaf = None
         for component in self.components:
             component_leaf = component.resolve_session_leaf(req, node)
             component.register_session_leaf(session_id, component_leaf)
+            if (
+                component.component_type == BASE_COMPONENT_TYPE
+                and component_leaf is not None
+            ):
+                full_leaf = component_leaf.id
+        return full_leaf
 
     def _remember_closed_session(self, session_id: str) -> None:
         self._closed_session_ids[session_id] = None
@@ -97,6 +105,9 @@ class UnifiedSessionRefTracker:
         if generation is None:
             generation = self.open_radix_session(session_id)
         return generation
+
+    def current_generation(self, session_id: str) -> Optional[int]:
+        return self._session_generations.get(session_id)
 
     def release_radix_session(self, session_id: str) -> int:
         if not self.enable_session_radix_cache or session_id is None:

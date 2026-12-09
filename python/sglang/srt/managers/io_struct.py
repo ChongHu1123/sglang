@@ -166,6 +166,30 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     # from the accumulated context so the new turn sees only the original input.
     # Not supported in streaming sessions.
     drop_previous_output: Optional[bool] = None
+    umbp_retention_id: Optional[str] = None
+    umbp_retention_revision: Optional[int] = None
+    umbp_retention_lease_ms: Optional[int] = None
+
+    def __post_init__(self):
+        instance = self.umbp_retention_id
+        revision = self.umbp_retention_revision
+        lease = self.umbp_retention_lease_ms
+        if instance is None and revision is None and lease is None:
+            return
+        from sglang.srt.mem_cache.storage.umbp.retention import (
+            valid_instance,
+            valid_revision,
+        )
+
+        if not (
+            valid_instance(instance)
+            and valid_revision(revision)
+            and type(lease) is int
+            and 0 < lease < 2**32
+        ):
+            raise ValueError(
+                "UMBP generation requires an instance, a positive uint64 revision, and a positive uint32 lease_ms"
+            )
 
 
 # Type definitions for multimodal input data
@@ -510,7 +534,18 @@ class GenerateReqInput:
         self._validate_inputs()
         self._determine_batch_size()
         if self.session_id is not None and self.session_params is not None:
-            raise ValueError("session_id and session_params cannot both be set.")
+            # Retention metadata does not request legacy history reconstruction.
+            retention_fields = {
+                "umbp_retention_id",
+                "umbp_retention_revision",
+                "umbp_retention_lease_ms",
+            }
+            if (
+                not isinstance(self.session_params, dict)
+                or not self.session_params
+                or not retention_fields.issuperset(self.session_params)
+            ):
+                raise ValueError("session_id and session_params cannot both be set.")
         self._handle_parallel_sampling()
 
         if self.is_single:
@@ -2820,16 +2855,24 @@ class OpenSessionReqInput(BaseReq, kw_only=True):
     session_id: Optional[str] = None
     streaming: Optional[bool] = None
     timeout: Optional[float] = None
+    umbp_retention_id: Optional[str] = None
 
 
 class CloseSessionReqInput(BaseReq, kw_only=True):
     session_id: str
+    umbp_retention_id: Optional[str] = None
+    umbp_retention_revision: Optional[int] = None
 
 
 class ReleaseUocrDocReqInput(BaseReq, kw_only=True):
     """Free the KV a split document retained for its next window."""
 
     doc_id: str
+
+
+class UMBPRetentionControlOutput(BaseReq, kw_only=True):
+    session_id: str
+    status: str
 
 
 class OpenSessionReqOutput(BaseReq, kw_only=True):

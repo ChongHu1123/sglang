@@ -44,6 +44,56 @@ curl -X POST http://localhost:30000/close_session \
 
 Closing removes the session's references but does not immediately free its KV. The KV remains reusable and returns to the normal eviction order.
 
+## UMBP branch soft retention
+
+A trusted orchestrator can opt into the completed FULL-page prefix on one MoRI
+DRAM owner. Use the Python HTTP server with one tokenizer worker, DP=TP=CP=PP=1,
+session radix caching, and the HiCache `mori` backend or the UMBP direct linker.
+Enable `UMBP_SOFT_RETENTION=1` on the masterless owner. Its local DRAM page LRU
+can still reclaim referenced data under pressure.
+
+Use a backend-specific base URL for the whole instance. On open the scheduler
+binds the supplied instance ID to a local session generation, an adapter epoch,
+and the original owner client and owner epoch. A later close uses that binding.
+A load balancer spanning independent servers needs affinity supplied by the
+orchestrator. Give every reopen a fresh, unique instance ID.
+
+| Operation | Request | Response |
+| --- | --- | --- |
+| Admit a branch | `POST /open_session` with `session_id`, fresh `umbp_retention_id`, `streaming=false`, and `capacity_of_str_len=0` | `{"session_id":"s","dispatched":true,"status":"ADMITTED"}` after capability discovery and scheduler admission. The first successful turn creates the owner's snapshot. Retry open with the same pair of IDs. |
+| Generate one turn | `POST /generate` with the full prompt, top-level `session_id`, and `session_params` containing `umbp_retention_id`, `umbp_retention_revision`, and `umbp_retention_lease_ms` | Terminal `meta_info.umbp_retention`, e.g. `{"status":"APPLIED","key_count":32}`. The generation response carries the soft-retention outcome independently of token generation. |
+| End a branch | `POST /close_session` with `session_id`, `umbp_retention_id`, and `umbp_retention_revision` above all issued turn revisions | A scheduler receipt with the owner result. `APPLIED` or `DUPLICATE` confirms the End. Use the original instance, scheduler URL, and revision for retries. |
+
+The terminal checkpoint expands the entire reusable FULL prefix, including
+device and host hits, using the backend's object-key mapping. A complete empty
+prefix replaces the previous set with zero keys. `INCOMPLETE` leaves the previous
+set and deadline in force. A higher revision with a complete snapshot renews
+the lease. A duplicate of the same payload and revision preserves the deadline.
+
+On the opt-in control endpoints, `dispatched` confirms the local IPC send.
+`UNAVAILABLE` (HTTP 503) means the result is uncertain. Retry the same operation.
+`INVALID` is HTTP 400, stale or conflicting revisions are HTTP 409, unknown
+instances are HTTP 404, and `LIMIT` is HTTP 429. A v0 owner or unsupported
+topology returns `UNSUPPORTED` (HTTP 501). A lost close acknowledgement leaves
+the branch closing and makes its original End revision retryable. Once the
+scheduler receives a terminal reply it can release the matching local session.
+The scheduler retains the original binding for close retries for up to the
+advertised maximum lease after the first terminal or uncertain End, subject to
+process lifetime. The adapter admits up to 1024 tracked bindings.
+
+A timeout on an explicitly opened session runs the session controller's local
+cleanup. A bare radix session ID has no controller timer. Top-level radix turns
+take the normal generation path and do not update the legacy session's
+`last_active_time`. Timeout releases the local references and carries no
+orchestrator-issued End revision.
+The last accepted UMBP lease expires at its original deadline. The application
+can send an ordered End earlier. Ordinary top-level `session_id` generation and
+the ordinary dispatch-only close work without explicit admission. Omitting both
+retention fields on close selects that ordinary path. An opted-in session
+requires its addressed End to close explicitly.
+[SGLang session lifecycle](https://github.com/sgl-project/sglang/pull/29173) ·
+[MoRI owner contract](https://github.com/ROCm/mori/pull/1164)
+
 ## Eviction behavior
 
 The cache tracks references independently for each UnifiedRadixCache component. Device and host eviction use the same session preference.

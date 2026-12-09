@@ -42,11 +42,13 @@ class Session:
         session_id: Optional[str] = None,
         streaming: bool = False,
         timeout: Optional[float] = None,
+        umbp_retention_id: Optional[str] = None,
     ):
         self.session_id = session_id if session_id is not None else uuid.uuid4().hex
         self.capacity_of_str_len = capacity_of_str_len
         self.streaming = streaming
         self.timeout = timeout
+        self.umbp_retention_id = umbp_retention_id
         self.last_active_time: float = time.monotonic()
         # rid -> that turn's request; a new turn may continue from any of them.
         self.turns: Dict[str, Req] = {}
@@ -374,6 +376,7 @@ class SessionController:
                 session_id,
                 streaming=bool(recv_req.streaming),
                 timeout=recv_req.timeout,
+                umbp_retention_id=getattr(recv_req, "umbp_retention_id", None),
             )
             log_info_on_rank0(
                 logger, f"Session opened: {session_id} (active={len(self.sessions)})"

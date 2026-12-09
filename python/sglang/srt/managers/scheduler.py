@@ -226,6 +226,7 @@ from sglang.srt.managers.io_struct import (
     SlowDownReqOutput,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
+    UMBPRetentionControlOutput,
     UnloadLoRAAdapterReqInput,
     UnloadLoRAAdapterReqOutput,
     UpdateCacheLinkerReqInput,
@@ -3718,11 +3719,35 @@ class Scheduler(
         mm_inputs.release_features()
         req.multimodal_inputs = None
 
+    def _bind_session_generation(self, req: Req, session_id: str) -> None:
+        if req.umbp_retention_result is None:
+            req.session_generation = self.tree_cache.ensure_session_generation(
+                session_id
+            )
+        elif req.umbp_retention is not None:
+            self.tree_cache.bind_umbp_generation(req, session_id)
+
     def _create_generation_req(
         self, recv_req: TokenizedGenerateReqInput, *args, **kwargs
     ) -> Req:
         """Extension point for request-local state, including session requests."""
-        return Req(*args, **kwargs)
+        req = Req(*args, **kwargs)
+        params = recv_req.session_params
+        if params is not None and params.umbp_retention_id is not None:
+            from sglang.srt.mem_cache.storage.umbp.retention import (
+                supports_retention_control,
+            )
+
+            if self.enable_session_radix_cache and supports_retention_control():
+                req.umbp_retention = (
+                    params.umbp_retention_id,
+                    params.umbp_retention_revision,
+                    params.umbp_retention_lease_ms,
+                )
+                req.umbp_retention_result = {"status": "INCOMPLETE"}
+            else:
+                req.umbp_retention_result = {"status": "UNSUPPORTED"}
+        return req
 
     def handle_generate_request(
         self,
@@ -3822,9 +3847,7 @@ class Scheduler(
             req.tokenizer = self.tokenizer
 
             if radix_native_session:
-                req.session_generation = self.tree_cache.ensure_session_generation(
-                    recv_req.session_id
-                )
+                self._bind_session_generation(req, recv_req.session_id)
 
             if is_beam:
                 error_msg = self.beam_coordinator.validate_and_init(req, recv_req)
@@ -3866,9 +3889,7 @@ class Scheduler(
                 dllm_config=self.dllm_config,
             )
             if self.enable_session_radix_cache:
-                req.session_generation = self.tree_cache.ensure_session_generation(
-                    session_id
-                )
+                self._bind_session_generation(req, session_id)
             # TODO: set trace context
             if self.metrics_reporter.enable_metrics:
                 req.time_stats.set_metrics_collector(self.metrics_collector)
@@ -7740,6 +7761,24 @@ class Scheduler(
         return ExpertDistributionReqOutput()
 
     def open_session(self, recv_req: OpenSessionReqInput):
+        if recv_req.umbp_retention_id is not None:
+            sid, instance = recv_req.session_id, recv_req.umbp_retention_id
+            session = self.session_controller.get(sid)
+            if not self.enable_session_radix_cache or recv_req.streaming:
+                status = "UNSUPPORTED"
+            elif session is not None and (
+                session.umbp_retention_id != instance or session.close_on_finish
+            ):
+                status = "CONFLICT"
+            else:
+                status = self.tree_cache.open_umbp_retention(
+                    sid, instance, retry=session is not None
+                )
+                if status == "ADMITTED" and session is None:
+                    self.session_controller.open(recv_req)
+            return UMBPRetentionControlOutput(
+                rid=recv_req.rid, session_id=sid, status=status
+            )
         if (
             recv_req.streaming
             and get_exec().dllm.dllm_algorithm == "NemotronFastDiffuser"
@@ -7763,13 +7802,38 @@ class Scheduler(
         return None
 
     def close_session(self, recv_req: CloseSessionReqInput):
+        session_id = recv_req.session_id
+        session = self.session_controller.get(session_id)
+        instance = recv_req.umbp_retention_id
+        reply = None
+        if instance is not None or recv_req.umbp_retention_revision is not None:
+            from sglang.srt.mem_cache.storage.umbp.retention import valid_revision
+
+            revision = recv_req.umbp_retention_revision
+            if not instance or not valid_revision(revision):
+                status = "INVALID"
+            elif not self.enable_session_radix_cache:
+                status = "UNSUPPORTED"
+            else:
+                status = self.tree_cache.end_umbp_retention(
+                    session_id, instance, revision
+                )
+            reply = UMBPRetentionControlOutput(
+                rid=recv_req.rid, session_id=session_id, status=status
+            )
+            if (
+                status not in ("APPLIED", "DUPLICATE", "ENDED", "STALE_EPOCH")
+                or session is None
+                or session.umbp_retention_id != instance
+            ):
+                return reply
+        elif session is not None and session.umbp_retention_id is not None:
+            return
         if self.enable_session_radix_cache:
-            self.tree_cache.release_radix_session(recv_req.session_id)
-        if (
-            recv_req.session_id in self.session_controller
-            or not self.enable_session_radix_cache
-        ):
+            self.tree_cache.release_radix_session(session_id)
+        if session is not None or not self.enable_session_radix_cache:
             self.session_controller.close(recv_req)
+        return reply
 
     def release_uocr_doc(self, recv_req: ReleaseUocrDocReqInput):
         """Free the window a split document retained for its next window."""

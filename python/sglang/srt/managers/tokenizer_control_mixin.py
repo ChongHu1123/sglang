@@ -9,6 +9,7 @@ import uuid
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import fastapi
+import zmq
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.lora.lora_registry import LoRARef
@@ -200,6 +201,9 @@ def check_one_payload_per_engine_rank(payloads: List[bytes]) -> None:
             "serialized_named_tensors must hold one payload per engine rank "
             f"(tp_size * pp_size = {expected}), got {len(payloads)}"
         )
+
+
+_UMBP_CONTROL_TIMEOUT_S = 10.0
 
 
 class TokenizerControlMixin:
@@ -1084,11 +1088,48 @@ class TokenizerControlMixin:
             return results
         return [pushed.fill(load) for load in results]
 
+    async def _umbp_session_control(self, obj):
+        # Only this topology has a single scheduler address for all three operations.
+        from sglang.srt.mem_cache.storage.umbp.retention import (
+            supports_retention_control,
+            valid_instance,
+        )
+
+        receipt = {"session_id": obj.session_id, "dispatched": False}
+        if not supports_retention_control():
+            return {**receipt, "status": "UNSUPPORTED"}
+        if not obj.session_id or not valid_instance(obj.umbp_retention_id):
+            return {**receipt, "status": "INVALID"}
+        self.auto_create_handle_loop()
+        obj.rid = uuid.uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        self.umbp_control_futures[obj.rid] = future
+
+        async def dispatch_and_wait():
+            await self._async_dispatch_to_scheduler(obj)
+            receipt["dispatched"] = True
+            return await future
+
+        try:
+            status = await asyncio.wait_for(
+                dispatch_and_wait(), _UMBP_CONTROL_TIMEOUT_S
+            )
+        except (asyncio.TimeoutError, OSError, zmq.ZMQError) as exc:
+            logger.warning(
+                "UMBP control %s could not confirm delivery: %s", obj.rid, exc
+            )
+            status = "UNAVAILABLE"
+        finally:
+            self.umbp_control_futures.pop(obj.rid, None)
+        return {**receipt, "status": status}
+
     async def open_session(
         self: TokenizerManager,
         obj: OpenSessionReqInput,
         request: Optional[fastapi.Request] = None,
     ):
+        if obj.umbp_retention_id is not None:
+            return await self._umbp_session_control(obj)
         self.auto_create_handle_loop()
         if obj.streaming:
             if get_exec().dllm.dllm_algorithm == "NemotronFastDiffuser":
@@ -1122,6 +1163,8 @@ class TokenizerControlMixin:
         obj: CloseSessionReqInput,
         request: Optional[fastapi.Request] = None,
     ):
+        if obj.umbp_retention_id is not None or obj.umbp_retention_revision is not None:
+            return await self._umbp_session_control(obj)
         await self._async_dispatch_to_scheduler(obj)
 
     def release_uocr_doc(self: TokenizerManager, doc_id: str) -> None:

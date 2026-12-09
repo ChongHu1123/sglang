@@ -402,6 +402,9 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         # every layer, and a layer is read back as a byte range inside it.
         return component_keys, multiplier
 
+    def retention_keys(self, page_keys: list[str]) -> tuple[list[str], int]:
+        return self._object_keys_for_pages(page_keys, PoolTransfer(name=PoolName.KV))
+
     def _page_exists(self, page_keys: list[str], transfer: PoolTransfer) -> list[bool]:
         objects_per_page = self.pools[transfer.name].objects_per_page
         max_objects = CHUNK_PAGES * self.num_layers
