@@ -3722,12 +3722,15 @@ class Scheduler(
         req.multimodal_inputs = None
 
     def _bind_session_generation(self, req: Req, session_id: str) -> None:
-        if req.umbp_retention_result is None:
+        if req.umbp_retention is not None:
+            self.tree_cache.bind_umbp_generation(req, session_id)
+        elif (
+            req.umbp_retention_result is None
+            or req.umbp_retention_result["status"] == "UNSUPPORTED"
+        ):
             req.session_generation = self.tree_cache.ensure_session_generation(
                 session_id
             )
-        elif req.umbp_retention is not None:
-            self.tree_cache.bind_umbp_generation(req, session_id)
 
     def _create_generation_req(
         self, recv_req: TokenizedGenerateReqInput, *args, **kwargs

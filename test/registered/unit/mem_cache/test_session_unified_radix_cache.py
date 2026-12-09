@@ -10,6 +10,7 @@ import sys
 import time
 import unittest
 from array import array
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -122,6 +123,117 @@ class TestSessionUnifiedRadixCache(CustomTestCase):
         register(self.cache, [1, 2, 3, 4], "s1", old_generation)
 
         self.assertEqual(self.full.session_ref(leaf), 0)
+
+    def test_unsupported_retention_registers_only_in_its_local_generation(self):
+        from sglang.srt.managers.io_struct import SessionParams
+        from sglang.srt.managers.scheduler import Scheduler
+
+        cache = self.cache
+        scheduler = SimpleNamespace(tree_cache=cache, enable_session_radix_cache=True)
+        tokens = array("q", [1, 2, 3, 4])
+        leaf = insert(cache, tokens)
+        params = SessionParams(
+            umbp_retention_id="old",
+            umbp_retention_revision=1,
+            umbp_retention_lease_ms=1000,
+        )
+
+        def create(params):
+            req = Scheduler._create_generation_req(
+                scheduler,
+                SimpleNamespace(session_params=params),
+                "r",
+                "",
+                tokens,
+                SamplingParams(),
+                session_id="s",
+            )
+            Scheduler._bind_session_generation(scheduler, req, "s")
+            return req
+
+        parallel = SimpleNamespace(dp_size=2, tp_size=1, pp_size=1, attn_cp_size=1)
+        with patch("sglang.srt.runtime_context.get_parallel", return_value=parallel):
+            plain = create(None)
+            opted_in = create(params)
+        self.assertEqual(opted_in.umbp_retention_result, {"status": "UNSUPPORTED"})
+        self.assertIsNone(opted_in.umbp_retention)
+        self.assertEqual(opted_in.session_generation, plain.session_generation)
+        self.assertEqual(
+            cache.session_refs.register_session_ref(opted_in, leaf.id), leaf.id
+        )
+        self.assertEqual(self.full.session_ref(leaf), 1)
+
+        cache.release_radix_session("s")
+        fresh = cache.open_radix_session("s")
+        self.assertNotEqual(fresh, opted_in.session_generation)
+        self.assertIsNone(cache.session_refs.register_session_ref(opted_in, leaf.id))
+        with patch(
+            "sglang.srt.mem_cache.storage.umbp.retention.supports_retention_control",
+            return_value=True,
+        ):
+            stale = create(params)
+        self.assertEqual(stale.umbp_retention_result, {"status": "UNKNOWN_INSTANCE"})
+        self.assertIsNone(stale.session_generation)
+        self.assertIsNone(cache.session_refs.register_session_ref(stale, leaf.id))
+        self.assertEqual(self.full.session_ref(leaf), 0)
+
+    def test_busy_end_starts_confirmation_window_on_owner_reply(self):
+        cache = self.cache
+        now = 100.0
+        clock = SimpleNamespace(monotonic=lambda: now)
+        owner = Mock()
+        owner.get_lifetime_capabilities.return_value = SimpleNamespace(
+            version=1, owner_epoch="e" * 32, max_lease_ms=60000
+        )
+        store = SimpleNamespace(client=owner)
+        with (
+            patch.dict(
+                sys.modules,
+                {"mori.umbp": SimpleNamespace(ContextRevision=lambda *args: args)},
+            ),
+            patch.object(cache, "_umbp_retention_backend", return_value=(store, store)),
+            patch("sglang.srt.mem_cache.storage.umbp.retention.time", clock),
+            patch("sglang.srt.mem_cache.unified_radix_cache.time", clock),
+        ):
+            for first in ("APPLIED", "UNAVAILABLE"):
+                with self.subTest(first=first):
+                    now = 100.0
+                    owner.end_context.reset_mock()
+                    owner.end_context.side_effect = [
+                        RuntimeError("lost reply")
+                        if first == "UNAVAILABLE"
+                        else SimpleNamespace(name=first),
+                        SimpleNamespace(name="DUPLICATE"),
+                    ]
+                    self.assertEqual(cache.open_umbp_retention("s", first), "ADMITTED")
+                    branch = cache._umbp_branches["s", first]
+                    branch.retry = Future()
+
+                    def end(revision=2):
+                        return cache.end_umbp_retention("s", first, revision)
+
+                    self.assertEqual(end(), "BUSY")
+                    now = 135.0
+                    self.assertEqual(end(), "BUSY")
+                    self.assertEqual(end(3), "CONFLICT")
+                    self.assertEqual(branch.route_expires_at, 160.0)
+                    owner.end_context.assert_not_called()
+                    branch.retry.set_result(("DUPLICATE", 114.0))
+                    now = 159.0
+                    self.assertEqual(end(), first)
+                    self.assertEqual(branch.route_expires_at, 219.0)
+                    cache.release_radix_session("s")
+                    now = 161.0
+                    cache.open_umbp_retention("other", "unused", retry=True)
+                    self.assertEqual(end(), "DUPLICATE")
+                    self.assertEqual(branch.route_expires_at, 219.0)
+                    now = 219.0
+                    cache.open_umbp_retention("other", "unused", retry=True)
+                    self.assertEqual(end(), "UNKNOWN_INSTANCE")
+                    self.assertEqual(
+                        [call.args[0] for call in owner.end_context.call_args_list],
+                        [(*branch.identity, 2)] * 2,
+                    )
 
     def test_eviction_prefers_unreferenced_full_kv(self):
         referenced = insert(self.cache, [1, 2, 3, 4])

@@ -188,7 +188,9 @@ class UMBPRetentionBranch:
         except RuntimeError:
             status = "UNAVAILABLE"
         if status in ("APPLIED", "DUPLICATE", "ENDED", "STALE_EPOCH", "UNAVAILABLE"):
-            if self.end_revision is None:
+            # BUSY only fenced the revision locally. Start the confirmation
+            # window when the first owner-facing End returns.
+            if self.end_status in (None, "BUSY"):
                 self.route_expires_at = time.monotonic() + self.max_lease_ms / 1000
             self.end_revision = revision
             if status != "UNAVAILABLE" or self.end_status in (None, "BUSY"):
