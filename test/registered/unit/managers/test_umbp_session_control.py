@@ -171,6 +171,24 @@ class TestControlDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0], calls[1])
 
+    def test_failed_background_reply_leaves_end_routable(self):
+        owner = Mock()
+        owner.replace_context.side_effect = [
+            SimpleNamespace(name="UNAVAILABLE"),
+            OSError("lost connection during replay"),
+        ]
+        owner.end_context.return_value.name = "APPLIED"
+        branch = UMBPRetentionBranch(None, owner, ("e" * 32, "a", "b"), 60000)
+        binding = SimpleNamespace(ContextRevision=lambda *args: args)
+        with patch.dict(sys.modules, {"mori.umbp": binding}):
+            with self.assertLogs(
+                "sglang.srt.mem_cache.storage.umbp.retention", "ERROR"
+            ):
+                self.assertEqual(branch.replace(1, ["key"], 30000), "RETRY_PENDING")
+                branch.retry.result(timeout=5)
+            self.assertEqual(branch.retry_status(1), "UNAVAILABLE")
+            self.assertEqual(branch.end(2), "APPLIED")
+
     def test_late_replay_acceptance_preserves_the_end_address(self):
         now = 100.0
         owner = Mock()

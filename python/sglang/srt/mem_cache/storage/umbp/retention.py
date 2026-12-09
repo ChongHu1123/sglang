@@ -1,5 +1,6 @@
 """Owner-bound soft retention for completed FULL radix prefixes."""
 
+import logging
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from uuid import uuid4
 # The supported process has one scheduler. Do not queue behind a stalled owner.
 _retry_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="umbp-replace")
 _retry_slot = BoundedSemaphore()
+logger = logging.getLogger(__name__)
 
 
 def _replace(client, context, keys, lease_ms) -> str:
@@ -28,7 +30,12 @@ def _submit_retry(client, context, keys, lease_ms, deadline) -> Future | None:
         try:
             if time.monotonic() >= deadline:
                 return "UNAVAILABLE", 0.0
-            status = _replace(client, context, list(snapshot), lease_ms)
+            try:
+                status = _replace(client, context, list(snapshot), lease_ms)
+            except Exception:
+                # A transport or binding failure after dispatch may have committed.
+                logger.exception("UMBP background Replace failed")
+                status = "UNAVAILABLE"
             # A late acceptance may need the End address for a full lease.
             # Only the scheduler thread updates the branch from this receipt.
             until = (
@@ -112,6 +119,8 @@ class UMBPRetentionBranch:
     def poll_retry(self) -> str:
         if self.retry is None:
             return "NO_RETRY"
+        if self.retry.cancelled():
+            return "UNAVAILABLE"
         if not self.retry.done():
             return "RETRY_PENDING"
         status, until = self.retry.result()
