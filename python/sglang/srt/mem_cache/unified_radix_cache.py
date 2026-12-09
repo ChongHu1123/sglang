@@ -5575,7 +5575,7 @@ class UnifiedRadixCache(BasePrefixCache):
         for key, branch in tuple(branches.items()):
             if (
                 branch.generation != self.session_refs.current_generation(key[0])
-                and not branch.retry_pending
+                and branch.poll_retry() != "RETRY_PENDING"
                 and branch.route_expires_at <= now
             ):
                 del branches[key]

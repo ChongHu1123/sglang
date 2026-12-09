@@ -1739,6 +1739,7 @@ def _umbp_control_response(receipt: dict) -> ORJSONResponse:
         "UNSUPPORTED": HTTPStatus.NOT_IMPLEMENTED,
         "UNAVAILABLE": HTTPStatus.SERVICE_UNAVAILABLE,
         "RETRY_PENDING": HTTPStatus.ACCEPTED,
+        "QUERY_UNAVAILABLE": HTTPStatus.SERVICE_UNAVAILABLE,
         "BUSY": HTTPStatus.CONFLICT,
         "NO_RETRY": HTTPStatus.NOT_FOUND,
     }.get(receipt["status"], HTTPStatus.INTERNAL_SERVER_ERROR)

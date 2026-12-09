@@ -294,7 +294,7 @@ class TestSessionUnifiedRadixCache(CustomTestCase):
             ),
         ):
             cache.checkpoint(req, up_to=len(tokens))
-            self.assertEqual(branch.retry.result(timeout=5), "DUPLICATE")
+            branch.retry.result(timeout=5)
         self.assertEqual(
             req.umbp_retention_result, {"status": "RETRY_PENDING", "key_count": 8}
         )

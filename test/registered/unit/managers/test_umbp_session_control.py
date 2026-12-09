@@ -89,6 +89,13 @@ class TestControlDelivery(unittest.IsolatedAsyncioTestCase):
                 await self.send(obj),
                 {"session_id": "s", "dispatched": True, "status": "UNAVAILABLE"},
             )
+            query = UMBPReplaceStatusReqInput(
+                session_id="s", umbp_retention_id="x", umbp_retention_revision=1
+            )
+            self.assertEqual(
+                await self.send(query),
+                {"session_id": "s", "dispatched": True, "status": "QUERY_UNAVAILABLE"},
+            )
         TokenizerManager._handle_umbp_control_output(
             self.manager,
             UMBPRetentionControlOutput(rid=obj.rid, session_id="s", status="APPLIED"),
@@ -158,11 +165,43 @@ class TestControlDelivery(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(scheduler.ingest_requests.call_count, 2)
             finally:
                 release.set()
-            self.assertEqual(branch.retry.result(timeout=5), "DUPLICATE")
+            branch.retry.result(timeout=5)
             self.assertEqual(branch.retry_status(1), "DUPLICATE")
             self.assertEqual(branch.end(2), "APPLIED")
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0], calls[1])
+
+    def test_late_replay_acceptance_preserves_the_end_address(self):
+        now = 100.0
+        owner = Mock()
+        branch = UMBPRetentionBranch(None, owner, ("e" * 32, "a", "b"), 60000)
+
+        def replace(*args):
+            nonlocal now
+            if owner.replace_context.call_count == 1:
+                return SimpleNamespace(name="UNAVAILABLE")
+            now += 5.0
+            return SimpleNamespace(name="APPLIED")
+
+        owner.replace_context.side_effect = replace
+        with (
+            patch.dict(
+                sys.modules,
+                {"mori.umbp": SimpleNamespace(ContextRevision=lambda *args: args)},
+            ),
+            patch(
+                "sglang.srt.mem_cache.storage.umbp.retention.time",
+                SimpleNamespace(monotonic=lambda: now),
+            ),
+        ):
+            self.assertEqual(branch.replace(1, ["key"], 10000), "RETRY_PENDING")
+            branch.retry.result(timeout=5)
+            now = 111.0
+            self.assertEqual(branch.retry_status(1), "APPLIED")
+            self.assertEqual(branch.route_expires_at, 115.0)
+            now += 1
+            self.assertEqual(branch.poll_retry(), "APPLIED")
+            self.assertEqual(branch.route_expires_at, 115.0)
 
     def test_uncertain_owner_end_retries_original_identity(self):
         try:

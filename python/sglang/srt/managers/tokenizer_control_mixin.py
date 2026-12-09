@@ -82,6 +82,7 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReqOutput,
     SlowDownReqInput,
     SlowDownReqOutput,
+    UMBPReplaceStatusReqInput,
     UnloadLoRAAdapterReqInput,
     UnloadLoRAAdapterReqOutput,
     UpdateCacheLinkerReqInput,
@@ -1118,7 +1119,11 @@ class TokenizerControlMixin:
             logger.warning(
                 "UMBP control %s could not confirm delivery: %s", obj.rid, exc
             )
-            status = "UNAVAILABLE"
+            status = (
+                "QUERY_UNAVAILABLE"
+                if isinstance(obj, UMBPReplaceStatusReqInput)
+                else "UNAVAILABLE"
+            )
         finally:
             self.umbp_control_futures.pop(obj.rid, None)
         return {**receipt, "status": status}

@@ -78,7 +78,10 @@ Generation returns `RETRY_PENDING` once the worker accepts the replay. Poll
 `POST /umbp_retention_status` on the same backend with the session ID, instance
 and revision fields used by close. HTTP 202 means the replay is pending. HTTP
 200 with `APPLIED` or `DUPLICATE` confirms the owner result. The scheduler
-keeps the latest retry receipt for each tracked branch. `NO_RETRY` (404)
+can return HTTP 503 with `UNAVAILABLE` as the final replay receipt. HTTP 503
+with `QUERY_UNAVAILABLE` means the status query itself failed. Poll again
+at the same address and revision. Each tracked branch keeps its latest retry
+receipt. `NO_RETRY` (404)
 means there is no receipt for that revision. An occupied worker or an expired
 retry window leaves the initial outcome `UNAVAILABLE`.
 
@@ -90,7 +93,8 @@ After a terminal `UNAVAILABLE`, use a higher revision for a new generation
 or End. Generating again can produce different FULL pages.
 
 On the opt-in control endpoints, `dispatched` confirms the local IPC send.
-`UNAVAILABLE` (HTTP 503) means the result is uncertain. Retry the same operation.
+On open or close, `UNAVAILABLE` (HTTP 503) means the result is uncertain.
+Retry that open or close.
 `INVALID` is HTTP 400, stale or conflicting revisions are HTTP 409, unknown
 instances are HTTP 404, and `LIMIT` is HTTP 429. A v0 owner or unsupported
 topology returns `UNSUPPORTED` (HTTP 501). A lost close acknowledgement leaves

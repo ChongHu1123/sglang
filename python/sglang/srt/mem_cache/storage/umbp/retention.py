@@ -27,8 +27,16 @@ def _submit_retry(client, context, keys, lease_ms, deadline) -> Future | None:
     def run():
         try:
             if time.monotonic() >= deadline:
-                return "UNAVAILABLE"
-            return _replace(client, context, list(snapshot), lease_ms)
+                return "UNAVAILABLE", 0.0
+            status = _replace(client, context, list(snapshot), lease_ms)
+            # A late acceptance may need the End address for a full lease.
+            # Only the scheduler thread updates the branch from this receipt.
+            until = (
+                time.monotonic() + lease_ms / 1000
+                if status in ("APPLIED", "UNAVAILABLE")
+                else 0.0
+            )
+            return status, until
         finally:
             _retry_slot.release()
 
@@ -101,21 +109,26 @@ class UMBPRetentionBranch:
     def closed_status(self) -> str:
         return "CLOSING" if self.end_status in ("BUSY", "UNAVAILABLE") else "ENDED"
 
-    @property
-    def retry_pending(self) -> bool:
-        return self.retry is not None and not self.retry.done()
+    def poll_retry(self) -> str:
+        if self.retry is None:
+            return "NO_RETRY"
+        if not self.retry.done():
+            return "RETRY_PENDING"
+        status, until = self.retry.result()
+        self.route_expires_at = max(self.route_expires_at, until)
+        return status
 
     def retry_status(self, revision: int) -> str:
         if self.retry is None or revision != self.retry_revision:
             return "NO_RETRY"
-        return "RETRY_PENDING" if self.retry_pending else self.retry.result()
+        return self.poll_retry()
 
     def replace(self, revision: int, keys: list[str], lease_ms: int) -> str:
         from mori.umbp import ContextRevision
 
         if self.end_revision is not None:
             return self.closed_status
-        if self.retry_pending:
+        if self.poll_retry() == "RETRY_PENDING":
             return "BUSY"
         if lease_ms > self.max_lease_ms:
             return "LIMIT"
@@ -150,7 +163,7 @@ class UMBPRetentionBranch:
             return "CONFLICT"
         if revision <= self.highest_revision:
             return "STALE_REVISION"
-        if self.retry_pending:
+        if self.poll_retry() == "RETRY_PENDING":
             # Fence later turns immediately. The orchestrator retries this End
             # after the earlier Replace has left the original owner's client.
             if self.end_revision is None:
