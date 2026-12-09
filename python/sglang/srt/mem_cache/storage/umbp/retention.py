@@ -1,9 +1,42 @@
 """Owner-bound soft retention for completed FULL radix prefixes."""
 
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from threading import BoundedSemaphore
 from typing import Any, TypeGuard
 from uuid import uuid4
+
+# The supported process has one scheduler. Do not queue behind a stalled owner.
+_retry_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="umbp-replace")
+_retry_slot = BoundedSemaphore()
+
+
+def _replace(client, context, keys, lease_ms) -> str:
+    try:
+        return client.replace_context(context, keys, lease_ms).name
+    except (RuntimeError, TimeoutError):
+        return "UNAVAILABLE"
+
+
+def _submit_retry(client, context, keys, lease_ms, deadline) -> Future | None:
+    if time.monotonic() >= deadline or not _retry_slot.acquire(blocking=False):
+        return None
+    snapshot = tuple(keys)
+
+    def run():
+        try:
+            if time.monotonic() >= deadline:
+                return "UNAVAILABLE"
+            return _replace(client, context, list(snapshot), lease_ms)
+        finally:
+            _retry_slot.release()
+
+    try:
+        return _retry_worker.submit(run)
+    except RuntimeError:
+        _retry_slot.release()
+        return None
 
 
 def supports_retention_control() -> bool:
@@ -39,6 +72,8 @@ class UMBPRetentionBranch:
     end_revision: int | None = None
     end_status: str | None = None
     route_expires_at: float = 0
+    retry_revision: int | None = None
+    retry: Future | None = None
 
     @classmethod
     def open(cls, store, adapter_epoch: str):
@@ -64,38 +99,48 @@ class UMBPRetentionBranch:
 
     @property
     def closed_status(self) -> str:
-        return "CLOSING" if self.end_status == "UNAVAILABLE" else "ENDED"
+        return "CLOSING" if self.end_status in ("BUSY", "UNAVAILABLE") else "ENDED"
+
+    @property
+    def retry_pending(self) -> bool:
+        return self.retry is not None and not self.retry.done()
+
+    def retry_status(self, revision: int) -> str:
+        if self.retry is None or revision != self.retry_revision:
+            return "NO_RETRY"
+        return "RETRY_PENDING" if self.retry_pending else self.retry.result()
 
     def replace(self, revision: int, keys: list[str], lease_ms: int) -> str:
         from mori.umbp import ContextRevision
 
         if self.end_revision is not None:
             return self.closed_status
+        if self.retry_pending:
+            return "BUSY"
         if lease_ms > self.max_lease_ms:
             return "LIMIT"
         context = ContextRevision(*self.identity, revision)
         started = time.monotonic()
-        uncertain = False
-        for _ in range(2):
-            try:
-                status = self.client.replace_context(context, keys, lease_ms).name
-            except (RuntimeError, TimeoutError):
-                status = "UNAVAILABLE"
-            if status != "UNAVAILABLE":
-                break
-            # Retry this completed leaf on its bound owner, before returning to
-            # the scheduler. Never rebuild the snapshot from another generation.
-            uncertain = True
-            if time.monotonic() - started >= min(30.0, lease_ms / 1000):
-                break
-        if uncertain or status in ("APPLIED", "DUPLICATE"):
+        status = _replace(self.client, context, keys, lease_ms)
+        if status in ("APPLIED", "DUPLICATE", "UNAVAILABLE"):
             self.highest_revision = max(self.highest_revision, revision)
-        if status == "APPLIED" or uncertain:
+        if status in ("APPLIED", "UNAVAILABLE"):
             # This deadline keeps an End address; only the owner grants a lease.
             # A failed replacement may have left the previous, longer lease intact.
             self.route_expires_at = max(
                 self.route_expires_at, time.monotonic() + lease_ms / 1000
             )
+        if status == "UNAVAILABLE":
+            self.retry_revision = revision
+            self.retry = _submit_retry(
+                self.client,
+                context,
+                keys,
+                lease_ms,
+                started + min(30.0, lease_ms / 1000),
+            )
+            if self.retry is not None:
+                return "RETRY_PENDING"
         return status
 
     def end(self, revision: int) -> str:
@@ -105,6 +150,14 @@ class UMBPRetentionBranch:
             return "CONFLICT"
         if revision <= self.highest_revision:
             return "STALE_REVISION"
+        if self.retry_pending:
+            # Fence later turns immediately. The orchestrator retries this End
+            # after the earlier Replace has left the original owner's client.
+            if self.end_revision is None:
+                self.route_expires_at = time.monotonic() + self.max_lease_ms / 1000
+            self.end_revision = revision
+            self.end_status = "BUSY"
+            return "BUSY"
         try:
             status = self.client.end_context(
                 ContextRevision(*self.identity, revision)
@@ -115,6 +168,6 @@ class UMBPRetentionBranch:
             if self.end_revision is None:
                 self.route_expires_at = time.monotonic() + self.max_lease_ms / 1000
             self.end_revision = revision
-            if status != "UNAVAILABLE" or self.end_status is None:
+            if status != "UNAVAILABLE" or self.end_status in (None, "BUSY"):
                 self.end_status = status
         return status

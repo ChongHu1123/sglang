@@ -5575,6 +5575,7 @@ class UnifiedRadixCache(BasePrefixCache):
         for key, branch in tuple(branches.items()):
             if (
                 branch.generation != self.session_refs.current_generation(key[0])
+                and not branch.retry_pending
                 and branch.route_expires_at <= now
             ):
                 del branches[key]
@@ -5617,6 +5618,12 @@ class UnifiedRadixCache(BasePrefixCache):
             req.session_generation = branch.generation
             return
         req.umbp_retention = None
+
+    def umbp_replace_status(self, session_id: str, instance: str, revision: int) -> str:
+        branch = getattr(self, "_umbp_branches", {}).get((session_id, instance))
+        return (
+            branch.retry_status(revision) if branch is not None else "UNKNOWN_INSTANCE"
+        )
 
     def end_umbp_retention(self, session_id: str, instance: str, revision: int) -> str:
         branches = getattr(self, "_umbp_branches", {})

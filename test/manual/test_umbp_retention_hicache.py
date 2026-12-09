@@ -195,6 +195,16 @@ def _exercise(base_url, log_path):
     assert hits.get("storage", 0) == 0, hits
     key_count = 2 * ((len(target) - 1) // PAGE)
     assert hot["umbp_retention"] == {"status": "APPLIED", "key_count": key_count}, hot
+    assert (
+        post(
+            "/umbp_retention_status",
+            expected_status=404,
+            session_id=session,
+            umbp_retention_id=instance,
+            umbp_retention_revision=1,
+        ).json()["status"]
+        == "NO_RETRY"
+    )
     replace_ack = (
         f"UMBP ReplaceContext session={session} revision=1 "
         f"keys={key_count} status=APPLIED"

@@ -1,7 +1,9 @@
 """Delivery outcomes on the tokenizer's single-scheduler control channel."""
 
 import asyncio
+import sys
 import unittest
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -11,6 +13,7 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 from sglang.srt.managers.io_struct import (
     CloseSessionReqInput,
+    UMBPReplaceStatusReqInput,
     UMBPRetentionControlOutput,
 )
 from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
@@ -32,7 +35,7 @@ class TestControlDelivery(unittest.IsolatedAsyncioTestCase):
         )
 
     def send(self, obj):
-        return TokenizerControlMixin._umbp_session_control(self.manager, obj)
+        return TokenizerControlMixin.umbp_session_control(self.manager, obj)
 
     async def test_dp_rejected_before_dispatch(self):
         parallel = SimpleNamespace(dp_size=2, tp_size=1, pp_size=1, attn_cp_size=1)
@@ -50,7 +53,10 @@ class TestControlDelivery(unittest.IsolatedAsyncioTestCase):
     async def test_correlates_out_of_order_replies_by_control_rid(self, supported):
         queue = asyncio.Queue()
         self.manager._async_dispatch_to_scheduler.side_effect = queue.put
-        first, second = self.request("old"), self.request("new")
+        first = self.request("old")
+        second = UMBPReplaceStatusReqInput(
+            session_id="s", umbp_retention_id="new", umbp_retention_revision=1
+        )
         calls = [asyncio.create_task(self.send(obj)) for obj in (first, second)]
         await queue.get()
         await queue.get()
@@ -104,6 +110,59 @@ class TestControlDelivery(unittest.IsolatedAsyncioTestCase):
                         umbp_retention_revision=revision,
                         umbp_retention_lease_ms=lease,
                     )
+
+    def test_scheduler_processes_plain_batch_while_replace_retry_is_pending(self):
+        from sglang.srt.managers.scheduler import Scheduler
+
+        entered, release = Event(), Event()
+        calls = []
+        owner = Mock()
+        owner.end_context.return_value.name = "APPLIED"
+        branch = UMBPRetentionBranch(None, owner, ("e" * 32, "a", "b"), 60000)
+
+        def replace(context, keys, lease_ms):
+            calls.append((context, tuple(keys), lease_ms))
+            if len(calls) == 1:
+                return SimpleNamespace(name="UNAVAILABLE")
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("ordinary batch was blocked by the retry")
+            return SimpleNamespace(name="DUPLICATE")
+
+        owner.replace_context.side_effect = replace
+        scheduler = Mock(gracefully_exit=False)
+        scheduler.pause_state.paused = False
+        scheduler.get_next_batch_to_run.side_effect = [
+            SimpleNamespace(batch_to_run=batch, running_batch=batch)
+            for batch in ("retained", "ordinary")
+        ]
+
+        def finish(batch, result):
+            if batch == "retained":
+                keys = ["prompt", "sampled-decode"]
+                self.assertEqual(branch.replace(1, keys, 30000), "RETRY_PENDING")
+                keys.clear()
+            else:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(branch.retry_status(1), "RETRY_PENDING")
+                self.assertEqual(branch.end(2), "BUSY")
+                self.assertEqual(branch.replace(3, [], 500), "CLOSING")
+                owner.end_context.assert_not_called()
+                scheduler.gracefully_exit = True
+
+        scheduler.process_batch_result.side_effect = finish
+        binding = SimpleNamespace(ContextRevision=lambda *args: args)
+        with patch.dict(sys.modules, {"mori.umbp": binding}):
+            try:
+                Scheduler.event_loop_normal(scheduler)
+                self.assertEqual(scheduler.ingest_requests.call_count, 2)
+            finally:
+                release.set()
+            self.assertEqual(branch.retry.result(timeout=5), "DUPLICATE")
+            self.assertEqual(branch.retry_status(1), "DUPLICATE")
+            self.assertEqual(branch.end(2), "APPLIED")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
 
     def test_uncertain_owner_end_retries_original_identity(self):
         try:

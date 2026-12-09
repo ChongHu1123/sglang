@@ -181,6 +181,7 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReq,
     ShutdownReq,
     SlowDownReqInput,
+    UMBPReplaceStatusReqInput,
     UnloadLoRAAdapterReqInput,
     UpdateWeightFromDiskReqInput,
     UpdateWeightsFromDistributedReqInput,
@@ -1737,6 +1738,9 @@ def _umbp_control_response(receipt: dict) -> ORJSONResponse:
         "LIMIT": HTTPStatus.TOO_MANY_REQUESTS,
         "UNSUPPORTED": HTTPStatus.NOT_IMPLEMENTED,
         "UNAVAILABLE": HTTPStatus.SERVICE_UNAVAILABLE,
+        "RETRY_PENDING": HTTPStatus.ACCEPTED,
+        "BUSY": HTTPStatus.CONFLICT,
+        "NO_RETRY": HTTPStatus.NOT_FOUND,
     }.get(receipt["status"], HTTPStatus.INTERNAL_SERVER_ERROR)
     return ORJSONResponse(receipt, status_code=code)
 
@@ -1755,6 +1759,13 @@ async def open_session(obj: Annotated[OpenSessionReqInput, Body()], request: Req
         return session_id
     except Exception as e:
         return _create_error_response(e)
+
+
+@app.post("/umbp_retention_status")
+async def umbp_retention_status(obj: Annotated[UMBPReplaceStatusReqInput, Body()]):
+    """Read the owner receipt for a background Replace retry on this scheduler."""
+    receipt = await _global_state.tokenizer_manager.umbp_session_control(obj)
+    return _umbp_control_response(receipt)
 
 
 @app.api_route("/close_session", methods=["GET", "POST"])

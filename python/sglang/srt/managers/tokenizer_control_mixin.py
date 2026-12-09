@@ -1088,8 +1088,8 @@ class TokenizerControlMixin:
             return results
         return [pushed.fill(load) for load in results]
 
-    async def _umbp_session_control(self, obj):
-        # Only this topology has a single scheduler address for all three operations.
+    async def umbp_session_control(self, obj):
+        # Only this topology has a single scheduler address for the instance.
         from sglang.srt.mem_cache.storage.umbp.retention import (
             supports_retention_control,
             valid_instance,
@@ -1129,7 +1129,7 @@ class TokenizerControlMixin:
         request: Optional[fastapi.Request] = None,
     ):
         if obj.umbp_retention_id is not None:
-            return await self._umbp_session_control(obj)
+            return await self.umbp_session_control(obj)
         self.auto_create_handle_loop()
         if obj.streaming:
             if get_exec().dllm.dllm_algorithm == "NemotronFastDiffuser":
@@ -1164,7 +1164,7 @@ class TokenizerControlMixin:
         request: Optional[fastapi.Request] = None,
     ):
         if obj.umbp_retention_id is not None or obj.umbp_retention_revision is not None:
-            return await self._umbp_session_control(obj)
+            return await self.umbp_session_control(obj)
         await self._async_dispatch_to_scheduler(obj)
 
     def release_uocr_doc(self: TokenizerManager, doc_id: str) -> None:

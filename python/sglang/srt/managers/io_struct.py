@@ -2880,6 +2880,12 @@ class ReleaseUocrDocReqInput(BaseReq, kw_only=True):
     doc_id: str
 
 
+class UMBPReplaceStatusReqInput(BaseReq, kw_only=True):
+    session_id: str
+    umbp_retention_id: str
+    umbp_retention_revision: int
+
+
 class UMBPRetentionControlOutput(BaseReq, kw_only=True):
     session_id: str
     status: str

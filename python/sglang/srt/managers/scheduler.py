@@ -226,6 +226,7 @@ from sglang.srt.managers.io_struct import (
     SlowDownReqOutput,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
+    UMBPReplaceStatusReqInput,
     UMBPRetentionControlOutput,
     UnloadLoRAAdapterReqInput,
     UnloadLoRAAdapterReqOutput,
@@ -2202,6 +2203,7 @@ class Scheduler(
                 (AbortReq, self.abort_request),
                 (OpenSessionReqInput, self.open_session),
                 (CloseSessionReqInput, self.close_session),
+                (UMBPReplaceStatusReqInput, self.umbp_replace_status),
                 (ReleaseUocrDocReqInput, self.release_uocr_doc),
                 (
                     UpdateWeightFromDiskReqInput,
@@ -7800,6 +7802,21 @@ class Scheduler(
         ):
             return output
         return None
+
+    def umbp_replace_status(self, req: UMBPReplaceStatusReqInput):
+        from sglang.srt.mem_cache.storage.umbp.retention import valid_revision
+
+        if not valid_revision(req.umbp_retention_revision):
+            status = "INVALID"
+        elif not self.enable_session_radix_cache:
+            status = "UNSUPPORTED"
+        else:
+            status = self.tree_cache.umbp_replace_status(
+                req.session_id, req.umbp_retention_id, req.umbp_retention_revision
+            )
+        return UMBPRetentionControlOutput(
+            rid=req.rid, session_id=req.session_id, status=status
+        )
 
     def close_session(self, recv_req: CloseSessionReqInput):
         session_id = recv_req.session_id

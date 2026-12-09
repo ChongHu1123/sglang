@@ -72,9 +72,21 @@ the lease. A duplicate of the same payload and revision preserves the deadline.
 
 Submit one prompt with one sample per retention revision. Batch inputs and
 parallel sampling are rejected before tokenizer dispatch. If a Replace reply
-is uncertain, completion retries the captured payload once on its original
-owner within 30 seconds and within the requested lease. A final `UNAVAILABLE`
-leaves the owner outcome unknown. Use a higher revision for the next generation
+is uncertain, the scheduler can hand one exact replay to its background worker.
+The worker starts the RPC within 30 seconds and within the original lease.
+Generation returns `RETRY_PENDING` once the worker accepts the replay. Poll
+`POST /umbp_retention_status` on the same backend with the session ID, instance
+and revision fields used by close. HTTP 202 means the replay is pending. HTTP
+200 with `APPLIED` or `DUPLICATE` confirms the owner result. The scheduler
+keeps the latest retry receipt for each tracked branch. `NO_RETRY` (404)
+means there is no receipt for that revision. An occupied worker or an expired
+retry window leaves the initial outcome `UNAVAILABLE`.
+
+Wait for the receipt before issuing another turn on that branch. A turn that
+finishes while its predecessor is retrying receives `BUSY` for its checkpoint.
+A higher-revision close during replay fences later turns and returns `BUSY`
+(HTTP 409). Repeat that close with the same revision after the replay finishes.
+After a terminal `UNAVAILABLE`, use a higher revision for a new generation
 or End. Generating again can produce different FULL pages.
 
 On the opt-in control endpoints, `dispatched` confirms the local IPC send.
