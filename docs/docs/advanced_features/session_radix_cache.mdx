@@ -92,6 +92,12 @@ A higher-revision close during replay fences later turns and returns `BUSY`
 After a terminal `UNAVAILABLE`, use a higher revision for a new generation
 or End. Generating again can produce different FULL pages.
 
+A replay can observe `DUPLICATE` after the original RPC timed out and then
+committed. For `APPLIED`, `DUPLICATE`, or an uncertain replay, the scheduler
+keeps the original End address through one requested lease after the replay
+reply. Polling preserves that local deadline. The owner still expires a
+duplicate at the deadline of the first accepted Replace.
+
 On the opt-in control endpoints, `dispatched` confirms the local IPC send.
 On open or close, `UNAVAILABLE` (HTTP 503) means the result is uncertain.
 Retry that open or close.

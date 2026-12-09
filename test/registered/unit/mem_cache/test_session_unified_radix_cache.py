@@ -6,11 +6,12 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import ctypes
 import os
+import sys
 import time
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -138,6 +139,81 @@ class TestSessionUnifiedRadixCache(CustomTestCase):
 
         old_store = SimpleNamespace(client=object())
         self.assertIsNone(UMBPRetentionBranch.open(old_store, "adapter"))
+
+    def test_late_duplicate_end_routing_and_collection(self):
+        cache = self.cache
+        now = 100.0
+        clock = SimpleNamespace(monotonic=lambda: now)
+        owner = Mock()
+        owner.get_lifetime_capabilities.return_value = SimpleNamespace(
+            version=1, owner_epoch="e" * 32, max_lease_ms=10000
+        )
+        store = SimpleNamespace(client=owner)
+        binding = SimpleNamespace(ContextRevision=lambda *args: args)
+        with (
+            patch.dict(sys.modules, {"mori.umbp": binding}),
+            patch.object(cache, "_umbp_retention_backend", return_value=(store, store)),
+            patch("sglang.srt.mem_cache.storage.umbp.retention.time", clock),
+            patch("sglang.srt.mem_cache.unified_radix_cache.time", clock),
+        ):
+            for close in (False, True):
+                with self.subTest(close=close):
+                    now = 100.0
+                    owner_deadline = None
+                    calls = []
+
+                    def replace(context, keys, lease_ms):
+                        nonlocal now, owner_deadline
+                        calls.append((context, tuple(keys), lease_ms))
+                        if len(calls) == 1:
+                            return SimpleNamespace(name="UNAVAILABLE")
+                        # The original commits at 104. Its replay replies at 105.
+                        now = 104.0
+                        owner_deadline = now + lease_ms / 1000
+                        now = 105.0
+                        return SimpleNamespace(name="DUPLICATE")
+
+                    owner.replace_context.side_effect = replace
+                    instance = str(close)
+                    self.assertEqual(
+                        cache.open_umbp_retention("s", instance), "ADMITTED"
+                    )
+                    branch = cache._umbp_branches["s", instance]
+                    self.assertEqual(branch.replace(1, ["k"], 10000), "RETRY_PENDING")
+                    branch.retry.result(timeout=5)
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(calls[0], calls[1])
+                    cache.release_radix_session("s")
+                    now = 111.0
+
+                    def collect():
+                        cache.open_umbp_retention("other", "unused", retry=True)
+
+                    collect()  # Can run before any caller polls this receipt.
+                    self.assertLess(now, owner_deadline)
+                    self.assertEqual(
+                        cache.umbp_replace_status("s", instance, 1), "DUPLICATE"
+                    )
+                    self.assertEqual(branch.route_expires_at, 115.0)
+                    if close:
+                        owner.end_context.return_value.name = "APPLIED"
+                        self.assertEqual(
+                            cache.end_umbp_retention("s", instance, 2), "APPLIED"
+                        )
+                        owner.end_context.assert_called_once_with((*branch.identity, 2))
+                        now = 121.0  # The separate End retry window has passed.
+                    else:
+                        now = 114.0
+                        self.assertEqual(owner_deadline, now)
+                        collect()
+                        self.assertEqual(
+                            cache.umbp_replace_status("s", instance, 1), "DUPLICATE"
+                        )
+                        now = 115.0
+                    collect()
+                    self.assertEqual(
+                        cache.end_umbp_retention("s", instance, 2), "UNKNOWN_INSTANCE"
+                    )
 
     def test_timeout_releases_local_refs_and_leaves_the_owner_lease(self):
         from sglang.srt.managers.io_struct import OpenSessionReqInput

@@ -36,11 +36,12 @@ def _submit_retry(client, context, keys, lease_ms, deadline) -> Future | None:
                 # A transport or binding failure after dispatch may have committed.
                 logger.exception("UMBP background Replace failed")
                 status = "UNAVAILABLE"
-            # A late acceptance may need the End address for a full lease.
+            # A duplicate can acknowledge an original Replace that committed
+            # after its caller timed out. Keep its End address for a full lease.
             # Only the scheduler thread updates the branch from this receipt.
             until = (
                 time.monotonic() + lease_ms / 1000
-                if status in ("APPLIED", "UNAVAILABLE")
+                if status in ("APPLIED", "DUPLICATE", "UNAVAILABLE")
                 else 0.0
             )
             return status, until
