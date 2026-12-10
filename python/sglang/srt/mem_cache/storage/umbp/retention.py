@@ -26,23 +26,25 @@ class ReplaceWorker:
         self.closed = False
         self.lock = Lock()
 
-    def submit(self, fn, *args) -> Future | None:
+    def submit(self, future: Future, fn, *args) -> bool:
         with self.lock:
-            if self.closed or not self.slots.acquire(blocking=False):
-                return None
+            if self.closed:
+                return False
             if self.thread is None:
                 try:
-                    self.thread = Thread(
-                        target=self._run, name="umbp-replace", daemon=True
-                    )
-                    self.thread.start()
+                    thread = Thread(target=self._run, name="umbp-replace", daemon=True)
+                    thread.start()
                 except RuntimeError:
-                    self.thread = None
-                    self.slots.release()
-                    return None
-            future = Future()
-            self.queue.put((future, fn, args))
-            return future
+                    return False
+                self.thread = thread
+            if not self.slots.acquire(blocking=False):
+                return False
+            try:
+                self.queue.put((future, fn, args))
+            except BaseException:
+                self.slots.release()
+                raise
+            return True
 
     def _run(self):
         while (item := self.queue.get()) is not None:
@@ -107,7 +109,8 @@ def _submit_retry(client, context, keys, lease_ms, deadline) -> Future | None:
         )
         return status, until
 
-    return _retry_worker.submit(run)
+    future = Future()
+    return future if _retry_worker.submit(future, run) else None
 
 
 @dataclass
@@ -268,28 +271,37 @@ class UMBPRetentionBranch:
         context = ContextRevision(*self.identity, revision)
         snapshot = tuple(keys)
         cancelled = Event()
-        if not worker.responses.acquire(blocking=False):
-            return "BUSY"
-        future = worker.submit(
-            self._replace_admitted,
-            self.client,
-            context,
-            revision,
-            snapshot,
-            lease_ms,
-            worker,
-            cancelled,
-        )
-        if future is None:
-            worker.responses.release()
-            return "UNAVAILABLE" if worker.closed else "BUSY"
-        self._pending[future] = revision
-        return ReplaceCompletion(
+        future = Future()
+        completion = ReplaceCompletion(
             future,
             {"status": "UNAVAILABLE", "key_count": len(snapshot)},
             cancelled,
             worker.responses.release,
         )
+        if not worker.responses.acquire(blocking=False):
+            return "BUSY"
+        submitted = False
+        try:
+            # Register the End fence before the worker can send the RPC.
+            self._pending[future] = revision
+            submitted = worker.submit(
+                future,
+                self._replace_admitted,
+                self.client,
+                context,
+                revision,
+                snapshot,
+                lease_ms,
+                worker,
+                cancelled,
+            )
+        finally:
+            if not submitted:
+                self._pending.pop(future, None)
+                worker.responses.release()
+        if not submitted:
+            return "UNAVAILABLE" if worker.closed else "BUSY"
+        return completion
 
     def _replace_admitted(
         self, client, context, revision, keys, lease_ms, worker, cancelled

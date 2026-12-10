@@ -566,6 +566,49 @@ class TestControlDelivery(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(lane.responses.acquire(blocking=False))
             lane.responses.release()
 
+    def test_submission_failure_rolls_back_both_slots_and_end_fence(self):
+        from sglang.srt.mem_cache.storage.umbp import retention
+
+        for operation, error in (
+            ("start", RuntimeError("cannot start new thread")),
+            ("start", OSError("cannot allocate thread")),
+            ("Future", MemoryError()),
+            ("ReplaceCompletion", MemoryError()),
+            ("put", MemoryError()),
+        ):
+            with self.subTest(operation=operation, error=type(error).__name__):
+                worker = ReplaceWorker(capacity=1)
+                self.addCleanup(worker.close)
+                worker.queue = Mock(wraps=worker.queue)
+                target = {"start": retention.Thread, "put": worker.queue}.get(
+                    operation, retention
+                )
+                owner = Mock()
+                owner.replace_context.return_value.name = "APPLIED"
+                branch = UMBPRetentionBranch(None, owner, ("e", "a", "b"), 1000)
+                binding = SimpleNamespace(ContextRevision=lambda *args: args)
+                with patch.dict(sys.modules, {"mori.umbp": binding}):
+                    with patch.object(target, operation, side_effect=error):
+                        if isinstance(error, RuntimeError):
+                            self.assertEqual(
+                                branch.submit(worker, 1, ["key"], 50), "BUSY"
+                            )
+                        else:
+                            with self.assertRaises(type(error)):
+                                branch.submit(worker, 1, ["key"], 50)
+                    owner.replace_context.assert_not_called()
+                    self.assertFalse(branch.replace_in_flight())
+                    self.assertEqual(branch.highest_revision, 0)
+                    retried = branch.submit(worker, 1, ["key"], 50)
+                    retried.future.result(timeout=5)
+                    retried.result()
+                    self.assertEqual(
+                        retried.receipt, {"status": "APPLIED", "key_count": 1}
+                    )
+                    owner.replace_context.assert_called_once_with(
+                        (*branch.identity, 1), ["key"], 50
+                    )
+
     def test_queued_replace_keeps_original_owner_payload_and_replay_deadline(self):
         for rpc_seconds in (0.25, 1.5):
             with self.subTest(rpc_seconds=rpc_seconds):
