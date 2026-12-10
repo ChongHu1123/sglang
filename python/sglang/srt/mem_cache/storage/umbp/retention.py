@@ -2,16 +2,82 @@
 
 import logging
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
-from threading import BoundedSemaphore
-from typing import Any, TypeGuard
+from concurrent.futures import Future
+from dataclasses import dataclass, field
+from queue import Empty, SimpleQueue
+from threading import BoundedSemaphore, Event, Lock, Thread
+from typing import Any, Callable, TypeGuard
 from uuid import uuid4
 
-# The supported process has one scheduler. Do not queue behind a stalled owner.
-_retry_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="umbp-replace")
-_retry_slot = BoundedSemaphore()
 logger = logging.getLogger(__name__)
+MAX_BRANCHES = 1024
+
+
+class ReplaceWorker:
+    """A bounded FIFO for one scheduler's owner calls, including the running call."""
+
+    def __init__(self, capacity: int = MAX_BRANCHES):
+        self.slots = BoundedSemaphore(capacity)
+        # A completed RPC may still be holding a terminal response. Keep that
+        # capacity charged until the scheduler delivers or abandons the receipt.
+        self.responses = BoundedSemaphore(capacity)
+        self.queue = SimpleQueue()
+        self.thread = None
+        self.closed = False
+        self.lock = Lock()
+
+    def submit(self, fn, *args) -> Future | None:
+        with self.lock:
+            if self.closed or not self.slots.acquire(blocking=False):
+                return None
+            if self.thread is None:
+                try:
+                    self.thread = Thread(
+                        target=self._run, name="umbp-replace", daemon=True
+                    )
+                    self.thread.start()
+                except RuntimeError:
+                    self.thread = None
+                    self.slots.release()
+                    return None
+            future = Future()
+            self.queue.put((future, fn, args))
+            return future
+
+    def _run(self):
+        while (item := self.queue.get()) is not None:
+            future, fn, args = item
+            if future.set_running_or_notify_cancel():
+                try:
+                    value = fn(*args)
+                except Exception as exc:
+                    self.slots.release()
+                    future.set_exception(exc)
+                else:
+                    self.slots.release()
+                    future.set_result(value)
+            else:
+                self.slots.release()
+            # Do not keep the last owner's snapshot alive while the lane is idle.
+            del item, future, fn, args
+
+    def close(self):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            while True:
+                try:
+                    future, _, _ = self.queue.get_nowait()
+                except Empty:
+                    break
+                future.cancel()
+                self.slots.release()
+            self.queue.put(None)
+
+
+# A replay must never queue behind a stalled owner. Only the initial calls queue.
+_retry_worker = ReplaceWorker(capacity=1)
 
 
 def _replace(client, context, keys, lease_ms) -> str:
@@ -22,37 +88,59 @@ def _replace(client, context, keys, lease_ms) -> str:
 
 
 def _submit_retry(client, context, keys, lease_ms, deadline) -> Future | None:
-    if time.monotonic() >= deadline or not _retry_slot.acquire(blocking=False):
+    if time.monotonic() >= deadline:
         return None
-    snapshot = tuple(keys)
 
     def run():
+        if time.monotonic() >= deadline:
+            return "UNAVAILABLE", 0.0
         try:
-            if time.monotonic() >= deadline:
-                return "UNAVAILABLE", 0.0
-            try:
-                status = _replace(client, context, list(snapshot), lease_ms)
-            except Exception:
-                # A transport or binding failure after dispatch may have committed.
-                logger.exception("UMBP background Replace failed")
-                status = "UNAVAILABLE"
-            # A duplicate can acknowledge an original Replace that committed
-            # after its caller timed out. Keep its End address for a full lease.
-            # Only the scheduler thread updates the branch from this receipt.
-            until = (
-                time.monotonic() + lease_ms / 1000
-                if status in ("APPLIED", "DUPLICATE", "UNAVAILABLE")
-                else 0.0
-            )
-            return status, until
-        finally:
-            _retry_slot.release()
+            status = _replace(client, context, list(keys), lease_ms)
+        except Exception:
+            logger.exception("UMBP background Replace failed")
+            status = "UNAVAILABLE"
+        # A duplicate can acknowledge an original Replace that committed late.
+        until = (
+            time.monotonic() + lease_ms / 1000
+            if status in ("APPLIED", "DUPLICATE", "UNAVAILABLE")
+            else 0.0
+        )
+        return status, until
 
-    try:
-        return _retry_worker.submit(run)
-    except RuntimeError:
-        _retry_slot.release()
-        return None
+    return _retry_worker.submit(run)
+
+
+@dataclass
+class ReplaceCompletion:
+    future: Future
+    receipt: dict
+    cancelled: Event
+    release_response: Callable[[], None] | None
+
+    def _release(self):
+        if self.release_response is not None:
+            self.release_response()
+            self.release_response = None
+
+    def done(self) -> bool:
+        return self.future.done()
+
+    def result(self) -> None:
+        try:
+            self.receipt["status"] = (
+                "UNAVAILABLE" if self.future.cancelled() else self.future.result()
+            )
+        finally:
+            self._release()
+
+    def cancel(self) -> bool:
+        # A queued item keeps its capacity until the worker discards it.
+        # An issued RPC still orders End after the response is abandoned.
+        self.cancelled.set()
+        if self.release_response is not None:
+            release, self.release_response = self.release_response, None
+            self.future.add_done_callback(lambda _: release())
+        return not self.future.running()
 
 
 def supports_retention_control() -> bool:
@@ -90,6 +178,12 @@ class UMBPRetentionBranch:
     route_expires_at: float = 0
     retry_revision: int | None = None
     retry: Future | None = None
+    max_keys: int | None = None
+    max_bytes: int | None = None
+    # The scheduler owns admission and fencing. The worker publishes only
+    # the owner's result and replay address under the lock, after the RPC.
+    _pending: dict[Future, int] = field(default_factory=dict, init=False)
+    _lock: Any = field(default_factory=Lock, init=False)
 
     @classmethod
     def open(cls, store, adapter_epoch: str):
@@ -111,6 +205,8 @@ class UMBPRetentionBranch:
             client,
             (caps.owner_epoch, adapter_epoch, uuid4().hex),
             caps.max_lease_ms,
+            max_keys=getattr(caps, "max_keys", None),
+            max_bytes=getattr(caps, "max_bytes", None),
         )
 
     @property
@@ -118,6 +214,10 @@ class UMBPRetentionBranch:
         return "CLOSING" if self.end_status in ("BUSY", "UNAVAILABLE") else "ENDED"
 
     def poll_retry(self) -> str:
+        with self._lock:
+            return self._poll_retry()
+
+    def _poll_retry(self) -> str:
         if self.retry is None:
             return "NO_RETRY"
         if self.retry.cancelled():
@@ -129,58 +229,123 @@ class UMBPRetentionBranch:
         return status
 
     def retry_status(self, revision: int) -> str:
-        if self.retry is None or revision != self.retry_revision:
-            return "NO_RETRY"
-        return self.poll_retry()
+        self._prune()
+        if revision in self._pending.values():
+            return "REPLACE_PENDING"
+        with self._lock:
+            if self.retry is None or revision != self.retry_revision:
+                return "NO_RETRY"
+            return self._poll_retry()
 
-    def replace(self, revision: int, keys: list[str], lease_ms: int) -> str:
+    def _prune(self):
+        self._pending = {f: rev for f, rev in self._pending.items() if not f.done()}
+
+    def replace_in_flight(self) -> bool:
+        self._prune()
+        return bool(self._pending) or self.poll_retry() == "RETRY_PENDING"
+
+    def submit(
+        self, worker: ReplaceWorker, revision: int, keys: list[str], lease_ms: int
+    ) -> str | ReplaceCompletion:
         from mori.umbp import ContextRevision
 
         if self.end_revision is not None:
             return self.closed_status
+        if worker.closed:
+            return "UNAVAILABLE"
         if self.poll_retry() == "RETRY_PENDING":
             return "BUSY"
-        if lease_ms > self.max_lease_ms:
+        if (
+            lease_ms > self.max_lease_ms
+            or (self.max_keys is not None and len(keys) > self.max_keys)
+            or (
+                self.max_bytes is not None
+                and sum(len(key.encode("utf-8")) for key in keys) > self.max_bytes
+            )
+        ):
             return "LIMIT"
+        self._prune()
         context = ContextRevision(*self.identity, revision)
-        started = time.monotonic()
-        status = _replace(self.client, context, keys, lease_ms)
-        if status in ("APPLIED", "DUPLICATE", "UNAVAILABLE"):
-            self.highest_revision = max(self.highest_revision, revision)
-        if status in ("APPLIED", "UNAVAILABLE"):
-            # This deadline keeps an End address; only the owner grants a lease.
-            # A failed replacement may have left the previous, longer lease intact.
-            self.route_expires_at = max(
-                self.route_expires_at, time.monotonic() + lease_ms / 1000
-            )
-        if status == "UNAVAILABLE":
-            self.retry_revision = revision
-            self.retry = _submit_retry(
-                self.client,
-                context,
-                keys,
-                lease_ms,
-                started + min(30.0, lease_ms / 1000),
-            )
-            if self.retry is not None:
-                return "RETRY_PENDING"
+        snapshot = tuple(keys)
+        cancelled = Event()
+        if not worker.responses.acquire(blocking=False):
+            return "BUSY"
+        future = worker.submit(
+            self._replace_admitted,
+            self.client,
+            context,
+            revision,
+            snapshot,
+            lease_ms,
+            worker,
+            cancelled,
+        )
+        if future is None:
+            worker.responses.release()
+            return "UNAVAILABLE" if worker.closed else "BUSY"
+        self._pending[future] = revision
+        return ReplaceCompletion(
+            future,
+            {"status": "UNAVAILABLE", "key_count": len(snapshot)},
+            cancelled,
+            worker.responses.release,
+        )
+
+    def _replace_admitted(
+        self, client, context, revision, keys, lease_ms, worker, cancelled
+    ) -> str:
+        if worker.closed or cancelled.is_set():
+            return "UNAVAILABLE"
+        if self.poll_retry() == "RETRY_PENDING":
+            return "BUSY"
+        # Waiting behind another checkpoint does not spend this RPC's replay window.
+        deadline = time.monotonic() + min(30.0, lease_ms / 1000)
+        try:
+            status = _replace(client, context, list(keys), lease_ms)
+        except Exception:
+            logger.exception("UMBP initial Replace failed")
+            status = "UNAVAILABLE"
+        with self._lock:
+            if status in ("APPLIED", "DUPLICATE", "UNAVAILABLE"):
+                self.highest_revision = max(self.highest_revision, revision)
+            if status in ("APPLIED", "UNAVAILABLE"):
+                self.route_expires_at = max(
+                    self.route_expires_at, time.monotonic() + lease_ms / 1000
+                )
+            if status == "UNAVAILABLE":
+                self.retry_revision = revision
+                self.retry = None
+                with worker.lock:
+                    if not worker.closed and not cancelled.is_set():
+                        self.retry = _submit_retry(
+                            client,
+                            context,
+                            keys,
+                            lease_ms,
+                            deadline,
+                        )
+                if self.retry is not None:
+                    return "RETRY_PENDING"
         return status
 
     def end(self, revision: int) -> str:
         from mori.umbp import ContextRevision
 
-        if self.end_revision is not None and self.end_revision != revision:
-            return "CONFLICT"
-        if revision <= self.highest_revision:
-            return "STALE_REVISION"
-        if self.poll_retry() == "RETRY_PENDING":
-            # Fence later turns immediately. The orchestrator retries this End
-            # after the earlier Replace has left the original owner's client.
-            if self.end_revision is None:
-                self.route_expires_at = time.monotonic() + self.max_lease_ms / 1000
-            self.end_revision = revision
-            self.end_status = "BUSY"
-            return "BUSY"
+        self._prune()
+        with self._lock:
+            if self.end_revision is not None and self.end_revision != revision:
+                return "CONFLICT"
+            if (
+                revision <= max(self._pending.values(), default=0)
+                or revision <= self.highest_revision
+            ):
+                return "STALE_REVISION"
+            if self._pending or self._poll_retry() == "RETRY_PENDING":
+                if self.end_revision is None:
+                    self.route_expires_at = time.monotonic() + self.max_lease_ms / 1000
+                self.end_revision = revision
+                self.end_status = "BUSY"
+                return "BUSY"
         try:
             status = self.client.end_context(
                 ContextRevision(*self.identity, revision)

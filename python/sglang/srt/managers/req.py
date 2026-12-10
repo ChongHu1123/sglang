@@ -399,6 +399,7 @@ class Req(ReqDllmMixin):
         # Used by the session radix cache to reject registration after a close/reopen.
         self.session_generation: Optional[int] = None
         self.umbp_retention_result: dict | None = None
+        self.umbp_retention_completion = None
         self.umbp_retention: tuple[str, int, int] | None = None
         self.input_embeds = input_embeds
         self.positional_embed_overrides = positional_embed_overrides

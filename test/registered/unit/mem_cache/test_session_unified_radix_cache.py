@@ -113,6 +113,7 @@ class TestSessionUnifiedRadixCache(CustomTestCase):
     def setUp(self):
         self.cache = UnifiedRadixCache(make_params(enable_session=True))
         self.full = self.cache.components[ComponentType.FULL]
+        self.addCleanup(self.cache.shutdown)
 
     def test_reopen_rejects_stale_generation(self):
         leaf = insert(self.cache, [1, 2, 3, 4])
@@ -291,7 +292,12 @@ class TestSessionUnifiedRadixCache(CustomTestCase):
                         cache.open_umbp_retention("s", instance), "ADMITTED"
                     )
                     branch = cache._umbp_branches["s", instance]
-                    self.assertEqual(branch.replace(1, ["k"], 10000), "RETRY_PENDING")
+                    completion = branch.submit(
+                        cache._umbp_replace_worker, 1, ["k"], 10000
+                    )
+                    completion.future.result(timeout=5)
+                    completion.result()
+                    self.assertEqual(completion.receipt["status"], "RETRY_PENDING")
                     branch.retry.result(timeout=5)
                     self.assertEqual(len(calls), 2)
                     self.assertEqual(calls[0], calls[1])
@@ -371,7 +377,10 @@ class TestSessionUnifiedRadixCache(CustomTestCase):
 
         write("parent")
         lease_ms = 1200
-        self.assertEqual(branch.replace(1, ["parent"], lease_ms), "APPLIED")
+        completion = branch.submit(cache._umbp_replace_worker, 1, ["parent"], lease_ms)
+        completion.future.result(timeout=5)
+        completion.result()
+        self.assertEqual(completion.receipt["status"], "APPLIED")
         controller.maybe_reap(time.monotonic(), interval=0)
         self.assertIsNone(controller.get("s"))
         self.assertEqual(self.full.session_ref(leaf), 0)
@@ -482,6 +491,8 @@ class TestSessionUnifiedRadixCache(CustomTestCase):
             ),
         ):
             cache.checkpoint(req, up_to=len(tokens))
+            req.umbp_retention_completion.future.result(timeout=5)
+            req.umbp_retention_completion.result()
             branch.retry.result(timeout=5)
         self.assertEqual(
             req.umbp_retention_result, {"status": "RETRY_PENDING", "key_count": 8}
@@ -519,11 +530,13 @@ class TestSessionUnifiedRadixCache(CustomTestCase):
             client.replace_context(first, keys, 10000), ContextResult.DUPLICATE
         )
         cache._retain_umbp_prefix(req, leaf, expected_pages=4)
+        req.umbp_retention_completion.result()
         self.assertEqual(
             req.umbp_retention_result, {"status": "APPLIED", "key_count": 8}
         )
         expiry = branch.route_expires_at
         cache._retain_umbp_prefix(req, leaf, expected_pages=4)
+        req.umbp_retention_completion.result()
         self.assertEqual(req.umbp_retention_result["status"], "DUPLICATE")
         self.assertEqual(branch.route_expires_at, expiry)
         req.umbp_retention = ("first", 3, branch.max_lease_ms + 1)
@@ -555,6 +568,7 @@ class TestSessionUnifiedRadixCache(CustomTestCase):
         self.assertEqual(reopened.highest_revision, 0)
         req.session_generation = new_generation
         cache._retain_umbp_prefix(req, leaf, expected_pages=4)
+        req.umbp_retention_completion.result()
         self.assertEqual(
             client.replace_context(ContextRevision(*reopened.identity, 1), keys, 10000),
             ContextResult.DUPLICATE,

@@ -759,6 +759,8 @@ class UnifiedRadixCache(BasePrefixCache):
         self.sidecar_pool_specs.append(spec)
 
     def release_host_resources(self) -> None:
+        if (worker := getattr(self, "_umbp_replace_worker", None)) is not None:
+            worker.close()
         # Storage workers can still read host buffers after requests finish.
         # If a worker cannot stop, retain the buffers instead of freeing them.
         if self.cache_controller is not None:
@@ -4726,6 +4728,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def shutdown(self) -> None:
         """Best-effort auto-detach of the storage backend on process shutdown."""
+        if (worker := getattr(self, "_umbp_replace_worker", None)) is not None:
+            worker.close()
         if self._storage_attachment is not None:
             self._storage_attachment.shutdown()
 
@@ -5557,6 +5561,8 @@ class UnifiedRadixCache(BasePrefixCache):
         from uuid import uuid4
 
         from sglang.srt.mem_cache.storage.umbp.retention import (
+            MAX_BRANCHES,
+            ReplaceWorker,
             UMBPRetentionBranch,
             valid_instance,
         )
@@ -5569,13 +5575,14 @@ class UnifiedRadixCache(BasePrefixCache):
         if not hasattr(self, "_umbp_branches"):
             self._umbp_branches = {}
             self._umbp_adapter_epoch = uuid4().hex
+            self._umbp_replace_worker = ReplaceWorker()
         now = time.monotonic()
         branches = self._umbp_branches
         # A closed generation with a possibly live lease can still get an End retry.
         for key, branch in tuple(branches.items()):
             if (
                 branch.generation != self.session_refs.current_generation(key[0])
-                and branch.poll_retry() != "RETRY_PENDING"
+                and not branch.replace_in_flight()
                 and branch.route_expires_at <= now
             ):
                 del branches[key]
@@ -5591,7 +5598,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return "CONFLICT"
         if retry:
             return "UNKNOWN_INSTANCE"
-        if len(branches) >= 1024:
+        if len(branches) >= MAX_BRANCHES:
             return "LIMIT"
         try:
             branch = UMBPRetentionBranch.open(storage[0], self._umbp_adapter_epoch)
@@ -5686,15 +5693,33 @@ class UnifiedRadixCache(BasePrefixCache):
             req.umbp_retention_result = {"status": "INCOMPLETE"}
             return
         keys = list(dict.fromkeys(keys))
-        status = branch.replace(revision, keys, lease)
-        req.umbp_retention_result = {"status": status, "key_count": len(keys)}
-        logger.info(
-            "UMBP ReplaceContext session=%s revision=%s keys=%s status=%s",
-            session_id,
-            revision,
-            len(keys),
-            status,
-        )
+        key_count = len(keys)
+
+        def log_result(status):
+            logger.info(
+                "UMBP ReplaceContext session=%s revision=%s keys=%s status=%s",
+                session_id,
+                revision,
+                key_count,
+                status,
+            )
+
+        result = branch.submit(self._umbp_replace_worker, revision, keys, lease)
+        if isinstance(result, str):
+            req.umbp_retention_result = {"status": result, "key_count": key_count}
+            log_result(result)
+        else:
+            req.umbp_retention_result = result.receipt
+            req.umbp_retention_completion = result
+            # A caller may abandon the response after its RPC was issued.
+            # Record the operation's outcome independently of stream delivery.
+            result.future.add_done_callback(
+                lambda done: log_result(
+                    "UNAVAILABLE"
+                    if done.cancelled() or done.exception() is not None
+                    else done.result()
+                )
+            )
 
     def open_radix_session(self, session_id: str) -> Optional[int]:
         return self.session_refs.open_radix_session(session_id)

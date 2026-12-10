@@ -1738,6 +1738,7 @@ def _umbp_control_response(receipt: dict) -> ORJSONResponse:
         "LIMIT": HTTPStatus.TOO_MANY_REQUESTS,
         "UNSUPPORTED": HTTPStatus.NOT_IMPLEMENTED,
         "UNAVAILABLE": HTTPStatus.SERVICE_UNAVAILABLE,
+        "REPLACE_PENDING": HTTPStatus.ACCEPTED,
         "RETRY_PENDING": HTTPStatus.ACCEPTED,
         "QUERY_UNAVAILABLE": HTTPStatus.SERVICE_UNAVAILABLE,
         "BUSY": HTTPStatus.CONFLICT,
@@ -1764,7 +1765,7 @@ async def open_session(obj: Annotated[OpenSessionReqInput, Body()], request: Req
 
 @app.post("/umbp_retention_status")
 async def umbp_retention_status(obj: Annotated[UMBPReplaceStatusReqInput, Body()]):
-    """Read the owner receipt for a background Replace retry on this scheduler."""
+    """Read first-call progress or the latest replay receipt on this scheduler."""
     receipt = await _global_state.tokenizer_manager.umbp_session_control(obj)
     return _umbp_control_response(receipt)
 

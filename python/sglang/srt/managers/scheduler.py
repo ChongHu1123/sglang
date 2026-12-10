@@ -3330,6 +3330,7 @@ class Scheduler(
             sampling_params_pool=self.sampling_params_pool,
             send_abort_output=self.send_abort_output,
             stream_output=self.output_streamer.stream_output,
+            defer_response=self.defer_response,
         )
 
     def maybe_wire_uniboost_gamma_ada(self) -> None:
@@ -6808,9 +6809,9 @@ class Scheduler(
         )
 
         if self.deferred_responses.has_pending():
-            # Held responses are released by polling, not by a socket event:
-            # keep polling, and yield the GIL to the completion's worker.
-            time.sleep(0)
+            # A worker can finish without socket input. Bound the idle poll
+            # interval for both its receipt and incoming requests.
+            time.sleep(0.001)
         else:
             # sleep until next event
             self.maybe_sleep_on_idle()
@@ -6830,7 +6831,7 @@ class Scheduler(
         self.process_paused_linker_io()
         if self.deferred_responses.has_pending():
             self.deferred_responses.stream_released()
-            time.sleep(0)
+            time.sleep(0.001)
         if self.is_fully_idle():
             self.metrics_reporter.record_scheduler_idle()
         else:
