@@ -892,6 +892,13 @@ class _GenerationStreamAccumulator:
         if not (self.rids or is_idle_batch):
             return None
         customized_info = self.customized_info
+        if any(self.finished_reasons):
+            receipts = [
+                getattr(req, "umbp_retention_result", None) if reason else None
+                for req, reason in zip(self.output_reqs, self.finished_reasons)
+            ]
+            if any(receipts):
+                customized_info["umbp_retention"] = receipts
         if self.uocr_runtime is not None:
             customized_info = self.uocr_runtime.with_forced_tokens(
                 customized_info, self.uocr_forced_tokens

@@ -698,6 +698,9 @@ class TestEmitDecodeOutput(CustomTestCase):
         def custom_logit_processor(batch, result, req):
             req.custom_logit_processor = "processor"
 
+        def owner_receipt_at_retire(batch, result, req):
+            req.umbp_retention = ("instance", 1, 1000)
+
         def untyped_customized_info(batch, result, req):
             result.logits_output = LogitsProcessorOutput(
                 next_token_logits=None, customized_info={"grounding": [None]}
@@ -713,6 +716,7 @@ class TestEmitDecodeOutput(CustomTestCase):
             batch_logprobs,
             hidden_states,
             custom_logit_processor,
+            owner_receipt_at_retire,
             untyped_customized_info,
             weight_version_record,
         ):

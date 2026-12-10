@@ -231,12 +231,14 @@ def test_scheduler_polls_until_a_held_response_completes(state):
     Scheduler.defer_response(scheduler, req, completion)
     with (
         patch.object(SchedulerOutputStreamer, "_stream_output_generation") as stream,
-        patch("sglang.srt.managers.scheduler.time.sleep"),
+        patch("sglang.srt.managers.scheduler.time.sleep") as sleep,
     ):
         poll()
         assert req.defer_output
         stream.assert_not_called()
         scheduler.maybe_sleep_on_idle.assert_not_called()
+        if state in ("idle", "paused"):
+            sleep.assert_called_once_with(0.001)
 
         completion.set_result(None)
         poll()

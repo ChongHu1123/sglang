@@ -44,6 +44,96 @@ curl -X POST http://localhost:30000/close_session \
 
 Closing removes the session's references but does not immediately free its KV. The KV remains reusable and returns to the normal eviction order.
 
+## UMBP branch soft retention
+
+A trusted orchestrator can opt into the completed FULL-page prefix on one MoRI
+DRAM owner. Use the Python HTTP server with one tokenizer worker, DP=TP=CP=PP=1,
+session radix caching, and the HiCache `mori` backend or the UMBP direct linker.
+Enable `UMBP_SOFT_RETENTION=1` on the masterless owner. Its local DRAM page LRU
+can still reclaim referenced data under pressure.
+
+Use a backend-specific base URL for the whole instance. On open the scheduler
+binds the supplied instance ID to a local session generation, an adapter epoch,
+and the original owner client and owner epoch. A later close uses that binding.
+A load balancer spanning independent servers needs affinity supplied by the
+orchestrator. Give every reopen a fresh, unique instance ID.
+
+| Operation | Request | Response |
+| --- | --- | --- |
+| Admit a branch | `POST /open_session` with `session_id`, fresh `umbp_retention_id`, `streaming=false`, and `capacity_of_str_len=0` | `{"session_id":"s","dispatched":true,"status":"ADMITTED"}` after capability discovery and scheduler admission. The first successful turn creates the owner's snapshot. Retry open with the same pair of IDs. |
+| Generate one turn | `POST /generate` with the full prompt, top-level `session_id`, and `session_params` containing `umbp_retention_id`, `umbp_retention_revision`, and `umbp_retention_lease_ms` | Terminal `meta_info.umbp_retention`, e.g. `{"status":"APPLIED","key_count":32}`. The generation response carries the soft-retention outcome independently of token generation. |
+| End a branch | `POST /close_session` with `session_id`, `umbp_retention_id`, and `umbp_retention_revision` above all issued turn revisions | A scheduler receipt with the owner result. `APPLIED` or `DUPLICATE` confirms the End. Use the original instance, scheduler URL, and revision for retries. |
+
+The terminal checkpoint expands the entire reusable FULL prefix, including
+device and host hits, using the backend's object-key mapping. A complete empty
+prefix replaces the previous set with zero keys. `INCOMPLETE` leaves the previous
+set and deadline in force. A higher revision with a complete snapshot renews
+the lease. A duplicate of the same payload and revision preserves the deadline.
+
+Submit one prompt with one sample per retention revision. Batch inputs and
+parallel sampling are rejected before tokenizer dispatch. At completion the
+scheduler freezes the owner address, revision, FULL object keys and lease.
+A FIFO worker sends the first Replace in checkpoint order. The originating
+response waits for its receipt while other ready requests continue. Up to
+1024 checkpoints per scheduler may be queued, in flight or awaiting output.
+A checkpoint at capacity returns `BUSY`. Cancelling a held response drops
+its output and suppresses an unsent call. An issued call can still commit.
+If a Replace reply
+is uncertain, the scheduler can hand one exact replay to its background worker.
+The replay starts within 30 seconds and within one lease duration of the
+first owner call. Waiting in the FIFO precedes that window.
+Generation returns `RETRY_PENDING` once the worker accepts the replay. Poll
+`POST /umbp_retention_status` on the same backend with the session ID, instance
+and revision fields used by close. HTTP 202 with `REPLACE_PENDING` means
+the first call is still queued or running, including after its response was
+abandoned. HTTP 202 with `RETRY_PENDING` means the replay is pending. HTTP
+200 with `APPLIED` or `DUPLICATE` confirms the owner result. The scheduler
+can return HTTP 503 with `UNAVAILABLE` as the final replay receipt. HTTP 503
+with `QUERY_UNAVAILABLE` means the status query itself failed. Poll again
+at the same address and revision. Each tracked branch keeps its latest retry
+receipt. `NO_RETRY` (404)
+means there is no receipt for that revision. An occupied worker or an expired
+retry window leaves the initial outcome `UNAVAILABLE`.
+
+Wait for the receipt before issuing another turn on that branch. A turn that
+finishes while its predecessor is retrying receives `BUSY` for its checkpoint.
+A close above all admitted revisions during the initial calls or replay
+fences later turns and returns `BUSY`
+(HTTP 409). Repeat that close with the same revision after the replay finishes.
+After a terminal `UNAVAILABLE`, use a higher revision for a new generation
+or End. Generating again can produce different FULL pages.
+
+A replay can observe `DUPLICATE` after the original RPC timed out and then
+committed. For `APPLIED`, `DUPLICATE`, or an uncertain replay, the scheduler
+keeps the original End address through one requested lease after the replay
+reply. Polling preserves that local deadline. The owner still expires a
+duplicate at the deadline of the first accepted Replace.
+
+On the opt-in control endpoints, `dispatched` confirms the local IPC send.
+On open or close, `UNAVAILABLE` (HTTP 503) means the result is uncertain.
+Retry that open or close.
+`INVALID` is HTTP 400, stale or conflicting revisions are HTTP 409, unknown
+instances are HTTP 404, and `LIMIT` is HTTP 429. A v0 owner or unsupported
+topology returns `UNSUPPORTED` (HTTP 501). A lost close acknowledgement leaves
+the branch closing and makes its original End revision retryable. Once the
+scheduler receives a terminal reply it can release the matching local session.
+The scheduler retains the original binding for close retries for up to the
+advertised maximum lease after the first terminal or uncertain End, subject to
+process lifetime. The adapter admits up to 1024 tracked bindings.
+
+A timeout on an explicitly opened session runs the session controller's local
+cleanup. A bare radix session ID has no controller timer. Top-level radix turns
+take the normal generation path and do not update the legacy session's
+`last_active_time`. Timeout releases the local references and carries no
+orchestrator-issued End revision.
+The last accepted UMBP lease expires at its original deadline. The application
+can send an ordered End earlier. Ordinary top-level `session_id` generation and
+the ordinary dispatch-only close work without explicit admission. Omitting both
+retention fields on close selects that ordinary path. An opted-in session
+requires its addressed End to close explicitly.
+[SGLang session lifecycle](https://github.com/sgl-project/sglang/pull/29173) ·
+[MoRI owner contract](https://github.com/ROCm/mori/pull/1164)
+
 ## Eviction behavior
 
 The cache tracks references independently for each UnifiedRadixCache component. Device and host eviction use the same session preference.

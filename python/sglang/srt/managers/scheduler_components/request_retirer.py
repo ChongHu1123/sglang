@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
+    from sglang.srt.managers.deferred_output import ResponseCompletion
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
     from sglang.srt.managers.io_struct import AbortReq, FinishReasonDict
     from sglang.srt.managers.req import Req
@@ -46,6 +47,7 @@ class RequestRetirer:
         sampling_params_pool: SamplingParamsPool,
         send_abort_output: Callable[[AbortReq, Req], None],
         stream_output: Callable[..., None],
+        defer_response: Optional[Callable[[Req, ResponseCompletion], None]] = None,
     ):
         self.tree_cache = tree_cache
         self.beam_coordinator = beam_coordinator
@@ -54,6 +56,7 @@ class RequestRetirer:
         self.sampling_params_pool = sampling_params_pool
         self.send_abort_output = send_abort_output
         self.stream_output = stream_output
+        self.defer_response = defer_response
         # Called once per ended request; gamma-Ada records its latency.
         self.release_observer: Optional[Callable[[Req], None]] = None
 
@@ -111,8 +114,24 @@ class RequestRetirer:
         # HiSparse clears its mapping of the row before the row is freed.
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
-        if req.kv.holds_kv or req.kv.holds_mamba:
-            release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+        try:
+            if req.kv.holds_kv or req.kv.holds_mamba:
+                release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+            completion = getattr(req, "umbp_retention_completion", None)
+            if completion is not None:
+                if self.defer_response is None:
+                    completion.cancel()
+                else:
+                    self.defer_response(req, completion)
+                req.umbp_retention_completion = None
+        except Exception:
+            # The checkpoint may have submitted a Replace before KV release
+            # or registration of the deferred output failed.
+            completion = getattr(req, "umbp_retention_completion", None)
+            if completion is not None:
+                req.umbp_retention_completion = None
+                completion.cancel()
+            raise
 
     def retract(self, req: Req, *, offload_kv: bool) -> bool:
         """Release a retracted request's memory uncheckpointed; return whether it can resume."""

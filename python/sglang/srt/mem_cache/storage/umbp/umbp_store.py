@@ -1189,6 +1189,9 @@ class UMBPStore(HiCacheStorage):
         suffixes = self._anchor_key_suffixes()
         return [f"{key}{suffix}" for key in keys for suffix in suffixes], len(suffixes)
 
+    def retention_keys(self, page_keys: list[str]) -> tuple[list[str], int]:
+        return self._anchor_keys(page_keys)
+
     def _batch_preprocess(self, keys, host_indices):
         assert len(keys) > 0
         assert len(keys) == len(host_indices) // self.mem_pool_host.page_size
